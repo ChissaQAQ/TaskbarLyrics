@@ -1,16 +1,15 @@
-# 发布产物（单文件 exe 约 25MB，只作为 release 资产上传，不进仓库）。
-# 两条都要留：历史上输出过 wpf/publish/，现在 dotnet publish 落在项目目录下
-wpf/publish/
-wpf/TaskbarLyrics/publish/
-wpf/TaskbarLyrics/bin/
-wpf/TaskbarLyrics/obj/
-config.json
+# 构建与发布产物（单文件 exe 约 25MB，只作为 release 资产上传，不进仓库）
+/bin/
+/obj/
+/publish/
+/Temp/
 
-# 运行期产物（跟着 config.json 落在 exe 同目录或 %AppData%\TaskbarLyrics）
-error.log
-lyrics-cache/
-stats/
-art-cache/
+# 运行期产物（默认存在 %AppData%\TaskbarLyrics，便携测试时可能在根目录）
+/TaskbarLyrics-data/
+/config.json
+/error.log
+/lyrics-cache/
+/art-cache/
 
 # IDE
 .vs/

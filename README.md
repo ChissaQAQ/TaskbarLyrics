@@ -47,11 +47,15 @@
 - 统计页和年报的榜单配专辑封面、歌手头像
 - 托盘图标
 
-设置保存在 exe 旁边的 `config.json`，删掉就恢复默认。如果那个目录不能写（比如放在 Program Files 里），会改存到 `%AppData%\TaskbarLyrics\`。
+设置、听歌记录和日志存在 `%AppData%\TaskbarLyrics\`，封面和歌词缓存存在 `%LocalAppData%\TaskbarLyrics\`，exe 旁边不放任何文件。设置的「关于」页里有「数据文件夹」，点「打开」直接过去。删掉 `config.json` 就恢复默认。
 
-听歌统计记在 `config.json` 旁边的 `stats` 文件夹里，一个月一个文件，只存在本机，不上传。设置里可以关掉记录，也可以一键清空。每段记录有：开始时间和时区、听了多久、歌名、歌手、播放器，以及播放器报了的专辑、专辑歌手、曲目号、流派、随机 / 循环模式、歌曲时长和播放进度、这段为什么结束（暂停、切歌之类），还有歌词库里匹配到的歌曲 id 和专辑。
+想让设置和记录跟着 exe 走（比如放在 U 盘里），在 exe 旁边建一个叫 `TaskbarLyrics-data` 的文件夹，数据就全存进去（原来存在用户目录里的会搬进来）。
 
-统计页的封面和头像是播放时顺带存的：一首歌听满 8 秒后，封面优先用播放器给的那张，没有再从歌词的同一来源（网易云 / QQ 音乐）下载，歌手头像也从那里来。图存在 `config.json` 旁边的 `art-cache` 文件夹，打开统计页不联网，以前听的歌不会补图。设置里可以关掉，清空听歌记录时一起清掉。
+1.0.31 及以前的版本把数据放在 exe 旁边，第一次打开新版时会自动搬过去。
+
+听歌统计记在数据文件夹的 `stats` 里，一个月一个文件，只存在本机，不上传。设置里可以关掉记录，也可以一键清空。每段记录有：开始时间和时区、听了多久、歌名、歌手、播放器，以及播放器报了的专辑、专辑歌手、曲目号、流派、随机 / 循环模式、歌曲时长和播放进度、这段为什么结束（暂停、切歌之类），还有歌词库里匹配到的歌曲 id 和专辑。
+
+统计页的封面和头像是播放时顺带存的：一首歌听满 8 秒后，封面优先用播放器给的那张，没有再从歌词的同一来源（网易云 / QQ 音乐）下载，歌手头像也从那里来。图存在缓存文件夹的 `art-cache` 里，打开统计页不联网，以前听的歌不会补图。设置里可以关掉，清空听歌记录时一起清掉。
 
 ## 原理
 
@@ -61,49 +65,47 @@
 
 ## 已知问题
 
-- 拖进度条感知不到，歌词会接着按原来的节奏走，换首歌就好了
-- 程序启动前就在放的歌，从启动那一刻开始计时
+- 网易云音乐等不上报播放进度的客户端，拖进度条感知不到（换首歌就好了），程序启动前就在放的歌会从启动那一刻开始计时；QQ 音乐、Spotify、Apple Music、浏览器等上报 SMTC 时间轴的播放器支持拖进度条和中途启动对齐
 - 罗马音只有网易云有
 
 ## 开发
 
 ```powershell
-dotnet build wpf/TaskbarLyrics -c Release
+dotnet build -c Release
 
 # 先关掉正在运行的程序，不然 exe 被占用会报 MSB4018
 Stop-Process -Name TaskbarLyrics -Force -ErrorAction SilentlyContinue
-dotnet publish wpf/TaskbarLyrics -c Release -r win-x64 --self-contained false `
-  -p:PublishSingleFile=true -o wpf/publish
+dotnet publish -c Release -r win-x64 --self-contained false `
+  -p:PublishSingleFile=true -o publish
 
 # 测试歌词抓取（不读缓存）。时长秒可省略，网易云客户端不报时长
-wpf/publish/TaskbarLyrics.exe --lyrics-test "歌名" "歌手" [translation|romaji|off] [时长秒]
+publish/TaskbarLyrics.exe --lyrics-test "歌名" "歌手" [translation|romaji|off] [时长秒]
 
 # 测试检查更新
-wpf/publish/TaskbarLyrics.exe --update-test
+publish/TaskbarLyrics.exe --update-test
 
 # 听歌统计自测：不带参数跑断言；report 对本机真实记录出文字报告；
 # shot 把统计窗口、分享图、年度报告渲染成 PNG，浅色深色各一套（默认合成数据，加 real 用真实记录）
-wpf/publish/TaskbarLyrics.exe --stats-test [report | shot <目录> [real]]
+publish/TaskbarLyrics.exe --stats-test [report | shot <目录> [real]]
 ```
 
-代码在 `wpf/TaskbarLyrics/`：
+代码结构：
 
-| 文件 | 内容 |
+| 路径 | 内容 |
 | --- | --- |
-| `MainController.cs` | 主循环，读 SMTC、找当前行、交给界面 |
-| `SmtcListener.cs` | 监听系统媒体控件 |
-| `Lyrics.cs` | 抓歌词、选版本、对齐译文和逐字时间 |
-| `LyricsCache.cs` | 歌词缓存 |
-| `OverlayWindow.xaml(.cs)` | 歌词显示和动画 |
-| `NativeMethods.cs` | 挂进任务栏、置顶、鼠标穿透 |
-| `TaskbarFreeSpace.cs` | 计算任务栏上的空位 |
-| `SettingsWindow.xaml(.cs)` / `TrayIcon.cs` / `AppConfig.cs` | 设置、托盘、配置 |
-| `Updater.cs` | 检查和安装更新 |
-| `ListenStats.cs` | 记录听歌片段、读写统计文件 |
-| `StatsReport.cs` / `StatsWindow.xaml(.cs)` | 汇总统计、统计窗口 |
-| `ArtCollector.cs` / `ArtCache.cs` | 播放时收集封面和头像、本地图片缓存 |
-| `YearReportWindow.xaml(.cs)` / `ShareImage.cs` | 年度报告、把界面存成分享图 |
-| `StatsSelfTest.cs` | 听歌统计的控制台自测 |
+| `App.xaml(.cs)` | 应用入口与命令行自测/更新分发 |
+| `Core/MainController.cs` | 主循环，读 SMTC、找当前行、交给界面 |
+| `Core/AppConfig.cs` / `AppPaths.cs` / `Log.cs` / `Updater.cs` | 配置、数据目录与旧版迁移、日志、检查和安装更新 |
+| `Media/SmtcListener.cs` | 监听系统媒体控件 |
+| `Media/Lyrics.cs` / `LyricsCache.cs` | 抓歌词、选版本、对齐译文和逐字时间、本地缓存 |
+| `Media/ArtCollector.cs` / `ArtCache.cs` | 播放时收集封面和头像、本地图片缓存 |
+| `Platform/NativeMethods.cs` / `TaskbarFreeSpace.cs` | 挂进任务栏、置顶、鼠标穿透、计算任务栏空位 |
+| `Platform/Theme.cs` / `Autostart.cs` | 系统深浅色检测、开机自启 |
+| `Stats/ListenStats.cs` / `StatsReport.cs` | 记录听歌片段、读写统计文件、汇总统计 |
+| `Stats/ShareImage.cs` / `StatsSelfTest.cs` | 把界面存成分享图、听歌统计控制台自测 |
+| `UI/OverlayWindow.xaml(.cs)` / `KaraokeText.cs` | 歌词显示、动画与逐字高亮 |
+| `UI/SettingsWindow.xaml(.cs)` / `TrayIcon.cs` | 设置窗口、托盘图标 |
+| `UI/StatsWindow.xaml(.cs)` / `YearReportWindow.xaml(.cs)` / `StatsResources.xaml` | 统计窗口、年度报告与共享样式 |
 
 不少看着多余的写法是为了绕开 Windows 的坑，注释里有写原因，改之前可以先看看。
 
