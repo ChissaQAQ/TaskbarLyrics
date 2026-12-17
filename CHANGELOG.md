@@ -1,5 +1,13 @@
 # 更新日志
 
+## [2.0.0](https://github.com/ChissaQAQ/TaskbarLyrics/releases/tag/v2.0.0) · 正式版 · 2026-12-17
+
+- 任务栏歌词正式迁移至 Rust 和 CPUI。Windows 11 x64 可直接运行，无需安装 .NET。
+- 右键菜单支持切换译文、罗马音和关闭第二行，优化歌词分句、切歌封面和左右停靠的悬停效果。
+- 听歌统计整合年度报告，支持查看分时数据、筛选播放器和导出分享图。
+- 1.0.32 和 2.0 RC1 均可检查更新。首次进入 2.0 会导入旧配置和听歌记录，已使用 RC1 的用户沿用现有数据。
+- 正式版沿用 RC1 的功能和界面，新增候选版升级到同版本正式版的回归测试。
+
 ## [2.0.0-rc.1](https://github.com/ChissaQAQ/TaskbarLyrics/releases/tag/v2.0.0-rc.1) · 候选版 · 2026-12-17
 
 - 主程序迁至 Rust 和 CPUI。Windows x64 单文件运行，无需 .NET。

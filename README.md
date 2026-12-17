@@ -7,14 +7,15 @@
 
 ![逐字歌词、译文、悬停播放控制和右对齐动画](docs/taskbar-v2.gif)
 
-## 下载与试用
+## 下载与升级
 
-**2.0.0-rc.1 是候选版。** 面向 Windows 11 x64，采用 Rust 和 CPUI，运行无需安装 .NET。2.x 是后续开发主线，1.x 仍可从历史发布中下载。
+**TaskbarLyrics 2.0.0 正式版** 面向 Windows 11 x64，采用 Rust 和 CPUI，运行无需安装 .NET。
 
-- [试用 2.0 RC1](https://github.com/ChissaQAQ/TaskbarLyrics/releases/tag/v2.0.0-rc.1) · [稳定版下载](https://github.com/ChissaQAQ/TaskbarLyrics/releases/latest) · [更新日志](CHANGELOG.md)
-- 候选版需要手动下载。继续使用 1.x 稳定版的用户不会收到本次预发布更新。
-- 下载 `TaskbarLyrics-win-x64.zip`，解压到可写目录，退出旧的歌词条后运行 `TaskbarLyrics.exe`。程序未签名，下载后可用 `Get-FileHash "TaskbarLyrics.exe"` 核对同一发布页上的 `SHA256SUMS.txt`。
-- 试用期间可把新旧版本放在两个目录，保留原来的启动项。退出 2.0 后可以直接运行旧版。新版新增的数据不会自动写回旧版。
+[下载 Windows x64 ZIP](https://github.com/ChissaQAQ/TaskbarLyrics/releases/latest/download/TaskbarLyrics-win-x64.zip) · [单文件 EXE](https://github.com/ChissaQAQ/TaskbarLyrics/releases/latest/download/TaskbarLyrics.exe) · [发布页](https://github.com/ChissaQAQ/TaskbarLyrics/releases/latest) · [更新日志](CHANGELOG.md)
+
+- **首次使用**请将 ZIP 解压到可写目录，运行 `TaskbarLyrics.exe`。程序未签名，可用 `Get-FileHash "TaskbarLyrics.exe"` 对照同一发布页的 `SHA256SUMS.txt`。
+- **从 1.0.32 或 2.0 RC1 升级**可在设置里检查更新。手动更新时，先退出歌词条并关闭设置、统计窗口，再替换原目录中的同名 EXE。
+- **旧数据**会在 2.0 首次启动时导入。用过 RC1 的用户会继续使用已有的 2.0 配置和听歌记录。若要回退，可从[历史版本](https://github.com/ChissaQAQ/TaskbarLyrics/releases)下载旧程序。2.0 新增的数据不会自动写回 1.x。
 
 ## 第一次使用
 
@@ -46,7 +47,7 @@
 | 网络 | 沿用已有联网开关，1.x 没有此开关时保留原来的联网行为。在线搜词会向网易云音乐、QQ 音乐、LRCLIB 或酷狗查询歌名、歌手和时长，配图会请求相应图片服务。听歌历史保存在本机，可在「通用」里关闭记录。 |
 | 更新 | 自动检查可关闭。检查访问项目的 GitHub Releases，点击「更新并重启」后才下载并核对 SHA-256。稳定版跳过候选版。 |
 
-旧版与新版共用 `TaskbarLyrics` 自启动项。程序路径改变后，需要在新版本设置里重新启用自启动。2.x 的应用内升级仍需要正式发布后的真实链路验证。更多信息见[候选版说明](docs/rc1.md)。
+1.x 和 2.x 共用 `TaskbarLyrics` 自启动项。若程序路径改变，请在新版本的「设置 → 通用」中重新启用开机自启动。
 
 ## 性能
 

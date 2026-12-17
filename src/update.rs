@@ -256,6 +256,13 @@ pub fn test(dir: &Path) -> io::Result<()> {
         release("v2.1.0-rc.2", true),
         release("v2.0.0", false),
     ];
+    // 同版本的正式版应能覆盖候选版，正式版用户继续跳过后续预发布。
+    assert_eq!(
+        select(&list[2..], version("2.0.0-rc.1").unwrap())
+            .unwrap()
+            .tag,
+        "v2.0.0"
+    );
     assert_eq!(
         select(&list, version("2.0.0-rc.1").unwrap()).unwrap().tag,
         "v2.1.0-rc.2"

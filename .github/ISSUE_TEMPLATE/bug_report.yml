@@ -19,7 +19,7 @@ body:
     attributes:
       label: 程序版本
       description: 右键歌词条 →「打开设置…」→「关于」页可以看到
-      placeholder: 2.0.0-rc.1
+      placeholder: 2.0.0
     validations:
       required: true
 
