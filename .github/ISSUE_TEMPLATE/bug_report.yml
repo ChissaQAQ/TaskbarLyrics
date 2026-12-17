@@ -9,16 +9,17 @@ body:
 
         1. 播放器的「系统媒体控件（SMTC）」开关有没有打开。播放时按一下音量键，
            系统弹出的媒体浮层里能看到歌名 / 歌手 / 封面才算通 —— 看不到的话
-           任务栏这边什么都收不到，详见 [README](../#前提播放器必须打开系统媒体控件smtc上报)。
-        2. `error.log` 有没有内容。它优先写在 exe 同目录；exe 所在目录写不进去时
-           （比如放在 `C:\Program Files` 下）会改写到 `%AppData%\TaskbarLyrics\error.log`，两处都看一眼。
+           任务栏这边就收不到信息。请先在播放器里开启系统媒体控件。
+        2. 2.0 在设置 → 歌词中开启在线搜索后才会联网搜词。日志位于
+           `%LocalAppData%\TaskbarLyrics\v2\last-error.log`，便携版请查看数据目录的 v2 子目录。
+           请先去掉用户名和不相关的播放记录。
 
   - type: input
     id: version
     attributes:
       label: 程序版本
       description: 右键歌词条 →「打开设置…」→「关于」页可以看到
-      placeholder: 1.0.22
+      placeholder: 2.0.0-rc.1
     validations:
       required: true
 
@@ -54,14 +55,12 @@ body:
     attributes:
       label: 相关歌曲
       description: |
-        歌词抓错、逐字不对、没有译文这类问题**请务必填**（歌名 + 歌手）——
-        它们几乎都跟具体某首歌的曲库数据有关，有歌名才能用
-        `TaskbarLyrics.exe --lyrics-test "歌名" "歌手"` 复现。
+        如果方便，请提供歌名、歌手和发生问题的大致时间点，帮助复现歌词或封面问题。
       placeholder: Bi-Li-Li Emotion / 高橋洋子
 
   - type: textarea
     id: log
     attributes:
-      label: error.log 内容
+      label: last-error.log 内容
       description: 有就贴上来，没有留空
       render: text

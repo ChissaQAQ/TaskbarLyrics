@@ -1,31 +1,59 @@
-# 编译验证：确认任何人 clone 下来都能直接 build 出 exe。
-# 只跑 build/publish 不跑测试——这个项目的行为几乎全在 Win11 任务栏的真实
-# 窗口层级和 SMTC 上，CI runner 里没有可验的东西，硬凑单测只会给假安全感。
 name: build
 
 on:
   push:
     branches: [main]
+    tags: ['v2.*']
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    runs-on: windows-latest
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-python@v5
         with:
-          dotnet-version: '10.0.x'
+          python-version: '3.12'
 
-      # 与 README / 发布用的命令保持一致：框架依赖单文件（约 25MB，主要为 WinRT SDK 投影）
-      - name: 打包
-        run: >
-          dotnet publish -c Release -r win-x64
-          --self-contained false -p:PublishSingleFile=true -o publish
+      - name: 准备构建工具
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          python -m pip install "Pillow>=11,<13"
+
+      - name: 编译 Windows x64
+        run: |
+          cargo +stable fmt --check
+          if ($LASTEXITCODE) { exit 1 }
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$env:USERPROFILE=/build"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
+          ) -join [char]31
+          cargo +stable build --release --locked
+
+      - name: 嵌入应用资源
+        run: python -B "bench/package.py"
+
+      - name: 核对版本并测试
+        run: |
+          $version = (Get-Item "publish/v2/TaskbarLyrics.exe").VersionInfo.ProductVersion
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "标签与程序版本不一致"
+          }
+          foreach ($check in @("verify", "migration", "motion")) {
+            python -B "bench/$check.py"
+            if ($LASTEXITCODE) { exit 1 }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: TaskbarLyrics-win-x64
-          path: publish/TaskbarLyrics.exe
+          if-no-files-found: error
+          path: |
+            publish/v2/TaskbarLyrics.exe
+            publish/v2/TaskbarLyrics-win-x64.zip
+            publish/v2/SHA256SUMS.txt

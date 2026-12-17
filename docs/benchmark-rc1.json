@@ -1,0 +1,140 @@
+[
+  {
+    "engine": "rust",
+    "first_ms": 120.1398,
+    "launch_to_file_ms": 162.98,
+    "warmup_ms": 168.89,
+    "idle": {
+      "seconds": 4.016,
+      "cpu_ms": 46.875,
+      "core_pct": 1.167,
+      "ws_mib": 11.74,
+      "private_mib": 2.2
+    },
+    "active": {
+      "seconds": 12.024,
+      "cpu_ms": 140.625,
+      "core_pct": 1.17,
+      "ws_mib": 11.76,
+      "private_mib": 2.23
+    },
+    "median_us": 66.0,
+    "p95_us": 135,
+    "slow_frames": 0
+  },
+  {
+    "engine": "wpf",
+    "first_ms": 756.2663,
+    "launch_to_file_ms": 1179.59,
+    "warmup_ms": 1202.16,
+    "idle": {
+      "seconds": 4.017,
+      "cpu_ms": 296.875,
+      "core_pct": 7.39,
+      "ws_mib": 92.05,
+      "private_mib": 48.98
+    },
+    "active": {
+      "seconds": 12.026,
+      "cpu_ms": 578.125,
+      "core_pct": 4.807,
+      "ws_mib": 93.62,
+      "private_mib": 49.37
+    },
+    "median_us": 403.0,
+    "p95_us": 760,
+    "slow_frames": 0
+  },
+  {
+    "engine": "wpf",
+    "first_ms": 478.3859,
+    "launch_to_file_ms": 602.9,
+    "warmup_ms": 625.79,
+    "idle": {
+      "seconds": 4.017,
+      "cpu_ms": 312.5,
+      "core_pct": 7.779,
+      "ws_mib": 91.52,
+      "private_mib": 47.84
+    },
+    "active": {
+      "seconds": 12.012,
+      "cpu_ms": 593.75,
+      "core_pct": 4.943,
+      "ws_mib": 93.08,
+      "private_mib": 48.34
+    },
+    "median_us": 433.5,
+    "p95_us": 774,
+    "slow_frames": 0
+  },
+  {
+    "engine": "rust",
+    "first_ms": 88.6844,
+    "launch_to_file_ms": 120.5,
+    "warmup_ms": 126.1,
+    "idle": {
+      "seconds": 4.016,
+      "cpu_ms": 46.875,
+      "core_pct": 1.167,
+      "ws_mib": 11.74,
+      "private_mib": 2.2
+    },
+    "active": {
+      "seconds": 12.029,
+      "cpu_ms": 46.875,
+      "core_pct": 0.39,
+      "ws_mib": 11.75,
+      "private_mib": 2.22
+    },
+    "median_us": 83.0,
+    "p95_us": 153,
+    "slow_frames": 0
+  },
+  {
+    "engine": "rust",
+    "first_ms": 109.3125,
+    "launch_to_file_ms": 150.66,
+    "warmup_ms": 150.75,
+    "idle": {
+      "seconds": 4.015,
+      "cpu_ms": 15.625,
+      "core_pct": 0.389,
+      "ws_mib": 11.77,
+      "private_mib": 2.22
+    },
+    "active": {
+      "seconds": 12.015,
+      "cpu_ms": 62.5,
+      "core_pct": 0.52,
+      "ws_mib": 11.78,
+      "private_mib": 2.24
+    },
+    "median_us": 74.0,
+    "p95_us": 154,
+    "slow_frames": 0
+  },
+  {
+    "engine": "wpf",
+    "first_ms": 500.1474,
+    "launch_to_file_ms": 631.75,
+    "warmup_ms": 648.96,
+    "idle": {
+      "seconds": 4.017,
+      "cpu_ms": 93.75,
+      "core_pct": 2.334,
+      "ws_mib": 76.07,
+      "private_mib": 35.39
+    },
+    "active": {
+      "seconds": 12.012,
+      "cpu_ms": 656.25,
+      "core_pct": 5.463,
+      "ws_mib": 80.45,
+      "private_mib": 37.55
+    },
+    "median_us": 447.0,
+    "p95_us": 769,
+    "slow_frames": 0
+  }
+]
