@@ -111,7 +111,7 @@ fn button_samples(dir: &Path) {
             s.app.hover = true;
             s.draw_at(50);
             let base = s.draw_at(400).to_vec();
-            let bx = s.app.buttons.unwrap();
+            let (bx, _) = s.app.buttons.unwrap();
             for (i, paused) in [(0, false), (1, false), (2, false), (1, true)] {
                 s.app.paused = paused;
                 s.app.button = Some(i);

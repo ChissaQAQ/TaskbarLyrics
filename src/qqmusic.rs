@@ -1555,10 +1555,7 @@ pub fn seek_uia(target_ms: u64, duration_ms: u64) -> bool {
         Graphics::Gdi::ClientToScreen,
         UI::{
             HiDpi::{GetDpiForWindow, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext},
-            WindowsAndMessaging::{
-                GetClientRect, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEMOVE,
-            },
+            WindowsAndMessaging::GetClientRect,
         },
     };
     if duration_ms == 0 {
@@ -1632,6 +1629,7 @@ pub fn seek_uia(target_ms: u64, duration_ms: u64) -> bool {
                         if t0 != UIA_TextControlTypeId
                             || t2 != UIA_TextControlTypeId
                             || (t1 != UIA_SliderControlTypeId && t1 != UIA_PaneControlTypeId)
+                            || w[1].CurrentIsOffscreen().is_ok_and(|b| b.as_bool())
                         {
                             continue;
                         }
@@ -1689,6 +1687,9 @@ pub fn seek_uia(target_ms: u64, duration_ms: u64) -> bool {
                     {
                         continue;
                     }
+                    if child.CurrentIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                        continue;
+                    }
                     let Ok(r) = child.CurrentBoundingRectangle() else {
                         continue;
                     };
@@ -1708,45 +1709,203 @@ pub fn seek_uia(target_ms: u64, duration_ms: u64) -> bool {
             let (bx, by, bw) = found_bar?;
             let frac = (target_ms as f64 / duration_ms as f64).clamp(0.0, 1.0);
             let px = bx + (bw as f64 * frac).round() as i32;
-            let lparam = ((by & 0xffff) << 16) | (px & 0xffff);
-            let mut res = 0usize;
-            if SendMessageTimeoutW(
-                hwnd,
-                WM_MOUSEMOVE,
-                0,
-                lparam as isize,
-                SMTO_ABORTIFHUNG,
-                300,
-                &mut res,
-            ) == 0
-            {
-                return Some(false);
-            }
-            let down = SendMessageTimeoutW(
-                hwnd,
-                WM_LBUTTONDOWN,
-                1,
-                lparam as isize,
-                SMTO_ABORTIFHUNG,
-                300,
-                &mut res,
-            ) != 0;
-            let up = SendMessageTimeoutW(
-                hwnd,
-                WM_LBUTTONUP,
-                0,
-                lparam as isize,
-                SMTO_ABORTIFHUNG,
-                300,
-                &mut res,
-            ) != 0;
-            Some(down && up)
+            Some(send_client_click(hwnd, px, by))
         })();
         if !prev_dpi.is_null() {
             SetThreadDpiAwarenessContext(prev_dpi);
         }
         drop(guard);
         ok.unwrap_or(false)
+    }
+}
+
+unsafe fn send_client_click(hwnd: windows_sys::Win32::Foundation::HWND, px: i32, py: i32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    };
+    let lparam = ((py & 0xffff) << 16) | (px & 0xffff);
+    let mut res = 0usize;
+    unsafe {
+        if SendMessageTimeoutW(
+            hwnd,
+            WM_MOUSEMOVE,
+            0,
+            lparam as isize,
+            SMTO_ABORTIFHUNG,
+            300,
+            &mut res,
+        ) == 0
+        {
+            return false;
+        }
+        let down = SendMessageTimeoutW(
+            hwnd,
+            WM_LBUTTONDOWN,
+            1,
+            lparam as isize,
+            SMTO_ABORTIFHUNG,
+            300,
+            &mut res,
+        ) != 0;
+        let up = SendMessageTimeoutW(
+            hwnd,
+            WM_LBUTTONUP,
+            0,
+            lparam as isize,
+            SMTO_ABORTIFHUNG,
+            300,
+            &mut res,
+        ) != 0;
+        down && up
+    }
+}
+
+unsafe fn favorite_condition(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation2,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let btn = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+            .ok()?;
+        let like = uia
+            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("我喜欢"))
+            .ok()?;
+        let unlike = uia
+            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("取消喜欢"))
+            .ok()?;
+        let either = uia.CreateOrCondition(&like, &unlike).ok()?;
+        uia.CreateAndCondition(&btn, &either).ok()
+    }
+}
+
+/// 通过 UIA 只读检测 QQ 音乐当前歌曲是否已收藏（窗口最小化或隐藏至托盘时无需显露窗口）。
+pub fn favorite_state() -> Option<bool> {
+    use windows::Win32::{System::Com::*, UI::Accessibility::*};
+    let pid = find_daemon_pid()?;
+    process_exe(pid)?;
+    let hwnd = find_main_window(pid)?;
+    unsafe {
+        let uia: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = uia.SetConnectionTimeout(800);
+        let _ = uia.SetTransactionTimeout(800);
+        let root = uia
+            .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut c_void))
+            .ok()?;
+        let cond = favorite_condition(&uia)?;
+        let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        let count = arr.Length().unwrap_or(0).min(16);
+        let mut fallback = None;
+        for idx in 0..count {
+            let Ok(el) = arr.GetElement(idx) else {
+                continue;
+            };
+            if !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) {
+                continue;
+            }
+            let Ok(name) = el.CurrentName() else {
+                continue;
+            };
+            let liked = match name.to_string().as_str() {
+                "取消喜欢" => true,
+                "我喜欢" => false,
+                _ => continue,
+            };
+            if el.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool()) {
+                return Some(liked);
+            }
+            if fallback.is_none() {
+                fallback = Some(liked);
+            }
+        }
+        fallback
+    }
+}
+
+/// 通过 UIA 定位 QQ 音乐底栏“我喜欢 / 取消喜欢”按钮并点击切换，返回切换后的预期收藏状态。
+pub fn toggle_favorite_uia() -> Option<bool> {
+    use windows::Win32::{System::Com::*, UI::Accessibility::*};
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::GetClientRect,
+        },
+    };
+    let pid = find_daemon_pid()?;
+    process_exe(pid)?;
+    let hwnd = find_main_window(pid)?;
+    let guard = BackgroundReveal::open(hwnd, pid)?;
+    guard.notify_layout();
+
+    unsafe {
+        let prev_dpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
+        let res = (|| -> Option<bool> {
+            let mut origin = POINT::default();
+            let mut client = RECT::default();
+            if ClientToScreen(hwnd, &mut origin) == 0 || GetClientRect(hwnd, &mut client) == 0 {
+                return None;
+            }
+            let cw = client.right - client.left;
+            let ch = client.bottom - client.top;
+            if cw < 300 || ch < 200 {
+                return None;
+            }
+            let uia: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = uia.SetConnectionTimeout(800);
+            let _ = uia.SetTransactionTimeout(800);
+            let root = uia
+                .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut c_void))
+                .ok()?;
+            let cond = favorite_condition(&uia)?;
+            let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+            let count = arr.Length().unwrap_or(0).min(16);
+            for idx in 0..count {
+                let Ok(el) = arr.GetElement(idx) else {
+                    continue;
+                };
+                if !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool())
+                    || el.CurrentIsOffscreen().is_ok_and(|b| b.as_bool())
+                {
+                    continue;
+                }
+                let Ok(r) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                let cx = (r.left + r.right) / 2 - origin.x;
+                let cy = (r.top + r.bottom) / 2 - origin.y;
+                if w <= 0 || h <= 0 || cx < 0 || cx >= cw || cy < ch * 3 / 4 || cy >= ch {
+                    continue;
+                }
+                let Ok(name) = el.CurrentName() else {
+                    continue;
+                };
+                let was_liked = match name.to_string().as_str() {
+                    "取消喜欢" => true,
+                    "我喜欢" => false,
+                    _ => continue,
+                };
+                if send_client_click(hwnd, cx, cy) {
+                    return Some(!was_liked);
+                }
+                return None;
+            }
+            None
+        })();
+        if !prev_dpi.is_null() {
+            SetThreadDpiAwarenessContext(prev_dpi);
+        }
+        drop(guard);
+        res
     }
 }
 

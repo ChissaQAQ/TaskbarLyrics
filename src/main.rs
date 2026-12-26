@@ -5,6 +5,7 @@ mod config;
 mod cover;
 mod dashboard;
 mod desktop;
+mod flyout;
 mod history;
 mod host;
 mod lyrics;
@@ -68,6 +69,16 @@ fn main() {
         }
         return;
     }
+    if let Some(path) = args.get(2).filter(|_| args[1] == "--flyout-shots") {
+        let dir = std::path::Path::new(path);
+        std::fs::create_dir_all(dir).unwrap();
+        let log = dir.join("error.log");
+        std::panic::set_hook(Box::new(move |e| {
+            let _ = std::fs::write(&log, e.to_string());
+        }));
+        flyout::samples(dir);
+        return;
+    }
     if let Some(path) = args.get(2).filter(|_| args[1] == "--alignment-shots") {
         bench::alignment(std::path::Path::new(path));
         return;
@@ -122,6 +133,7 @@ fn main() {
         media::check();
         host::check();
         menu::check();
+        flyout::check();
         return;
     }
     if let Some(dir) = args.get(2).filter(|_| args[1] == "--bench") {

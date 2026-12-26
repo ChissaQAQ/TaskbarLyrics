@@ -9,8 +9,13 @@ use windows::{
     core::Interface,
 };
 pub const SIZE: u32 = 96;
+pub const LARGE: u32 = 256;
 pub fn decode(stream: &IRandomAccessStream) -> windows::core::Result<Vec<u8>> {
     scaled(stream, SIZE)
+}
+pub fn decode_large(stream: &IRandomAccessStream) -> windows::core::Result<Vec<u8>> {
+    stream.Seek(0)?;
+    scaled(stream, LARGE)
 }
 fn scaled(stream: &IRandomAccessStream, size: u32) -> windows::core::Result<Vec<u8>> {
     let decoder = BitmapDecoder::CreateAsync(stream)?.join()?;
@@ -106,6 +111,16 @@ pub fn download(url: &str) -> Option<Vec<u8>> {
     from_bytes(&bytes, SIZE)
         .ok()
         .filter(|p| p.len() == (SIZE * SIZE * 4) as usize)
+}
+pub fn download_pair(url: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let bytes = get(&url.replace("http://", "https://"))?;
+    let small = from_bytes(&bytes, SIZE)
+        .ok()
+        .filter(|p| p.len() == (SIZE * SIZE * 4) as usize)?;
+    let large = from_bytes(&bytes, LARGE)
+        .ok()
+        .filter(|p| p.len() == (LARGE * LARGE * 4) as usize);
+    Some((small, large))
 }
 pub fn portraits(cache: &Cache) {
     for [name, id] in cache.artists.iter().flatten().take(5) {

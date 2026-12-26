@@ -1,9 +1,9 @@
 use crate::{
     config::{Config, home},
-    desktop, menu,
+    desktop, flyout, menu,
 };
 use crate::{
-    media::{Command, Listener},
+    media::{Command, FlyoutLine, FlyoutMeta, Listener},
     view::{LINE_MS, Surface},
 };
 use std::{
@@ -80,19 +80,32 @@ impl Layer {
         cy: i32,
         popup: bool,
     ) -> Result<Self> {
+        let (class, proc): (
+            *const u16,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        ) = if popup {
+            (w!("LyricsCpuiMenu"), menu::procedure)
+        } else {
+            (w!("TaskbarLyricsOverlay"), procedure)
+        };
+        Self::new_custom(parent, locked, x, y, cx, cy, class, proc, popup)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_custom(
+        parent: HWND,
+        locked: bool,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        class: *const u16,
+        proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        popup: bool,
+    ) -> Result<Self> {
         unsafe {
-            let class = if popup {
-                w!("LyricsCpuiMenu")
-            } else {
-                w!("TaskbarLyricsOverlay")
-            };
             let module = GetModuleHandleW(null());
             let wc = WNDCLASSW {
-                lpfnWndProc: if popup {
-                    Some(menu::procedure)
-                } else {
-                    Some(procedure)
-                },
+                lpfnWndProc: Some(proc),
                 hInstance: module,
                 lpszClassName: class,
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -197,9 +210,57 @@ impl Layer {
     }
 }
 
-fn hit(x: f32, buttons: Option<f32>) -> Option<usize> {
-    let dx = x - buttons?;
-    (0.0..78.).contains(&dx).then_some((dx / 26.) as usize)
+fn demo_flyout(v: &crate::view::Lyrics, favorite: bool) -> (FlyoutMeta, Vec<FlyoutLine>) {
+    let lines_raw = [
+        crate::view::TOP,
+        crate::view::NEXT,
+        "风吹过海面，把远方的光送到你身旁",
+        "在清晨相遇",
+    ];
+    let lyrics: Vec<_> = lines_raw
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| FlyoutLine {
+            ms: i as u64 * LINE_MS,
+            text: t.into(),
+            sub: String::new(),
+            words: vec![],
+        })
+        .collect();
+    let active = Some((v.song_position / LINE_MS) as usize % lines_raw.len());
+    let meta = FlyoutMeta {
+        has_session: true,
+        source: "任务栏歌词 · 演示".into(),
+        playing: !v.paused,
+        title: v.title.clone(),
+        artist: v.artist.clone(),
+        album: "演示专辑".into(),
+        position_ms: v.song_position,
+        duration_ms: v.song_duration,
+        shuffle: false,
+        shuffle_enabled: false,
+        repeat: crate::media::RepeatMode::List,
+        repeat_enabled: false,
+        favorite_enabled: true,
+        favorite: Some(favorite),
+        active_line: active,
+        line_elapsed: v.elapsed,
+        lyrics_rev: 1,
+        cover_rev: 0,
+        online_enabled: false,
+    };
+    (meta, lyrics)
+}
+fn hit(x: f32, buttons: Option<(f32, usize)>) -> Option<usize> {
+    let (start, count) = buttons?;
+    if count == 0 {
+        return None;
+    }
+    let dx = x - start;
+    let total = 26. * count as f32;
+    (0.0..total)
+        .contains(&dx)
+        .then_some(((dx / 26.) as usize).min(count - 1))
 }
 fn hit_progress(px: f32, py: f32, rail: Option<cpui::Rect>, h: f32) -> Option<f32> {
     let r = rail?;
@@ -271,9 +332,11 @@ pub fn check() {
     assert_eq!(manual_left(&cfg, (-1920, 0), 100), -250);
     assert_eq!(anchor(100, 420, 200, "right"), 220);
     assert_eq!(anchor(100, 420, 200, "center"), 160);
-    assert_eq!(hit(184., Some(168.)), Some(0));
-    assert_eq!(hit(246., Some(168.)), None);
-    assert_eq!(hit(222., Some(168.)), Some(2));
+    assert_eq!(hit(184., Some((168., 3))), Some(0));
+    assert_eq!(hit(246., Some((168., 3))), None);
+    assert_eq!(hit(222., Some((168., 3))), Some(2));
+    assert_eq!(hit(246., Some((168., 4))), Some(3));
+    assert_eq!(hit(272., Some((168., 4))), None);
     let rail = Some(cpui::Rect::new(6., 44.5, 268., 2.));
     assert_eq!(hit_progress(140., 24., rail, 48.), None);
     assert!((hit_progress(140., 45., rail, 48.).unwrap() - 0.5).abs() < 0.01);
@@ -494,7 +557,7 @@ fn session(
         let cx = ((cfg.width as f32 * scale).round() as i32
             + if cfg.show_cover && !demo { cy } else { 0 }
             + if cfg.show_controls && !transient {
-                (96. * scale).round() as i32
+                (122. * scale).round() as i32
             } else {
                 0
             })
@@ -572,8 +635,11 @@ fn session(
         let mut animated = 0;
         let mut animation = Duration::ZERO;
         let mut popup: Option<menu::Popup> = None;
+        let mut card: Option<flyout::Popup> = None;
+        let mut card_blur_in_bar: Option<Instant> = None;
+        let mut demo_favorite = true;
         let mut pressed = None;
-        let mut drag = None;
+        let mut drag: Option<(POINT, i32, i32, bool)> = None;
         let mut seeking: Option<f32> = None;
         let mut high_resolution = false;
         let mut restart = false;
@@ -621,6 +687,9 @@ fn session(
                     dirty = true;
                 }
                 fullscreen = !probe && cfg.hide_on_fullscreen && desktop::full(hwnd);
+                if fullscreen || *hidden {
+                    card = None;
+                }
                 if let Some(ic) = &mut icon {
                     ic.tooltip(&v.title, &v.artist, locked)
                 }
@@ -665,6 +734,85 @@ fn session(
                 if msg.message == WM_QUIT {
                     break 'run;
                 }
+                if let Some(c) = card.as_mut().filter(|c| c.hwnd() == msg.hwnd) {
+                    if let Some(action) = c.event(&msg) {
+                        match action {
+                            flyout::Action::Close => {
+                                if msg.message == flyout::CANCEL {
+                                    let mut pt = POINT::default();
+                                    let mut wr = RECT::default();
+                                    if GetCursorPos(&mut pt) != 0
+                                        && GetWindowRect(hwnd, &mut wr) != 0
+                                        && (wr.left..=wr.right).contains(&pt.x)
+                                        && (wr.top..=wr.bottom).contains(&pt.y)
+                                    {
+                                        card_blur_in_bar = Some(Instant::now());
+                                    }
+                                }
+                                card = None;
+                            }
+                            flyout::Action::OpenSettings => {
+                                card = None;
+                                desktop::panel("--settings");
+                            }
+                            flyout::Action::PlayPause => {
+                                if let Some(l) = &listener {
+                                    let _ = l.controls.send(Command::PlayPause);
+                                } else {
+                                    v.paused = !v.paused;
+                                    dirty = true;
+                                }
+                            }
+                            flyout::Action::Prev => {
+                                if let Some(l) = &listener {
+                                    let _ = l.controls.send(Command::Prev);
+                                } else {
+                                    animation =
+                                        animation.saturating_sub(Duration::from_millis(LINE_MS));
+                                    dirty = true;
+                                }
+                            }
+                            flyout::Action::Next => {
+                                if let Some(l) = &listener {
+                                    let _ = l.controls.send(Command::Next);
+                                } else {
+                                    animation += Duration::from_millis(LINE_MS);
+                                    dirty = true;
+                                }
+                            }
+                            flyout::Action::Seek(target) => {
+                                if let Some(l) = &mut listener {
+                                    l.seek(target, v);
+                                } else {
+                                    animation = Duration::from_millis(target);
+                                }
+                                dirty = true;
+                            }
+                            flyout::Action::ToggleShuffle => {
+                                if let Some(l) = &mut listener {
+                                    l.toggle_shuffle();
+                                    dirty = true;
+                                }
+                            }
+                            flyout::Action::CycleRepeat => {
+                                if let Some(l) = &mut listener {
+                                    l.cycle_repeat();
+                                    dirty = true;
+                                }
+                            }
+                            flyout::Action::ToggleFavorite => {
+                                if let Some(l) = &mut listener {
+                                    l.toggle_favorite(v);
+                                } else {
+                                    demo_favorite = !demo_favorite;
+                                    v.favorite = Some(demo_favorite);
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let tray_event = msg.message == desktop::ICON_MSG + 1;
                 let picked = if let Some(p) = popup.as_mut().filter(|p| p.hwnd() == msg.hwnd) {
                     let Some(cmd) = p.event(&msg) else { continue };
@@ -699,6 +847,7 @@ fn session(
                         match ev {
                             WM_LBUTTONUP => 1,
                             WM_RBUTTONUP => {
+                                card = None;
                                 let song = listener.as_ref().and_then(Listener::offset);
                                 popup = menu::Popup::open(&cfg, *hidden, song);
                                 if popup.is_some() {
@@ -820,9 +969,11 @@ fn session(
                                 dirty = true;
                             } else {
                                 pressed = b;
-                                if b.is_none() && !transient {
-                                    SetCapture(hwnd);
-                                    drag = Some((p, x, y));
+                                if b.is_none() && !probe {
+                                    if !transient {
+                                        SetCapture(hwnd);
+                                    }
+                                    drag = Some((p, x, y, false));
                                 }
                             }
                         }
@@ -835,7 +986,14 @@ fn session(
                                 seeking = Some(ratio);
                                 v.progress_hover = Some(ratio);
                                 dirty = true;
-                            } else if let Some((origin, ox, oy)) = drag {
+                            } else if let Some((origin, ox, oy, ref mut moved)) = drag
+                                && !transient
+                                && (*moved
+                                    || (p.x - origin.x).abs() >= 5
+                                    || (p.y - origin.y).abs() >= 5)
+                            {
+                                *moved = true;
+                                card = None;
                                 x = (ox + p.x - origin.x)
                                     .clamp(rect.left, rect.right - drawn_width);
                                 if !taskbar {
@@ -862,9 +1020,11 @@ fn session(
                                     }
                                     dirty = true;
                                 }
-                            } else if let Some((_, ox, oy)) = drag.take() {
-                                ReleaseCapture();
-                                if x != ox || y != oy {
+                            } else if let Some((_, ox, oy, moved)) = drag.take() {
+                                if !transient {
+                                    ReleaseCapture();
+                                }
+                                if moved && (x != ox || y != oy) {
                                     if taskbar {
                                         cfg.auto_position = false;
                                         cfg.position = "custom".into();
@@ -881,17 +1041,54 @@ fn session(
                                         restart = true;
                                         break 'run;
                                     }
+                                } else if !moved && !probe {
+                                    let recent_blur = card_blur_in_bar
+                                        .take()
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
+                                    if card.is_some() || recent_blur {
+                                        card = None;
+                                    } else {
+                                        popup = None;
+                                        let mut anchor_rect = RECT::default();
+                                        if GetWindowRect(hwnd, &mut anchor_rect) != 0 {
+                                            let (meta, lyrics, cover) = if let Some(l) = &listener {
+                                                l.refresh_favorite();
+                                                (
+                                                    l.flyout_meta(v),
+                                                    l.flyout_lyrics(),
+                                                    l.flyout_cover(v),
+                                                )
+                                            } else {
+                                                let (m, ly) = demo_flyout(v, demo_favorite);
+                                                (m, ly, None)
+                                            };
+                                            card = flyout::Popup::open(
+                                                anchor_rect,
+                                                meta,
+                                                lyrics,
+                                                cover,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if let Some(i) = pressed.take().filter(|&i| Some(i) == b && v.hover) {
-                                if let Some(l) = &listener {
-                                    let _ = l.controls.send(match i {
+                                let offset = usize::from(v.favorite_enabled);
+                                if v.favorite_enabled && i == 0 {
+                                    if let Some(l) = &mut listener {
+                                        l.toggle_favorite(v);
+                                    } else {
+                                        demo_favorite = !demo_favorite;
+                                        v.favorite = Some(demo_favorite);
+                                    }
+                                } else if let Some(l) = &listener {
+                                    let _ = l.controls.send(match i - offset {
                                         0 => Command::Prev,
                                         1 => Command::PlayPause,
                                         _ => Command::Next,
                                     });
                                 } else {
-                                    match i {
+                                    match i - offset {
                                         1 => v.paused = !v.paused,
                                         0 => {
                                             animation = animation
@@ -945,6 +1142,12 @@ fn session(
                 } else {
                     None
                 };
+                if hover
+                    && !v.hover
+                    && let Some(l) = &listener
+                {
+                    l.refresh_favorite();
+                }
                 dirty |= hover != v.hover || button != v.button || prog_hover != v.progress_hover;
                 v.hover = hover;
                 v.button = button;
@@ -981,9 +1184,23 @@ fn session(
                     animation += now - last;
                     dirty |= !v.hover;
                 }
+                v.favorite_enabled = true;
+                v.favorite = Some(demo_favorite);
                 v.demo(animation.as_millis() as u64);
             }
             dirty |= v.sync_pause(start.elapsed().as_millis() as u64);
+            if let Some(c) = &mut card {
+                if let Some(l) = &listener {
+                    let meta = l.flyout_meta(v);
+                    c.sync(meta, || l.flyout_lyrics(), || l.flyout_cover(v));
+                } else {
+                    let (meta, lyrics) = demo_flyout(v, demo_favorite);
+                    c.sync(meta, || lyrics, || None);
+                }
+                if c.tick().is_err() {
+                    card = None;
+                }
+            }
             last = now;
             let moving = !v.hover && !v.paused && v.words.last().is_some_and(|w| w.1 > v.elapsed);
             let show = !probe && !*hidden && !fullscreen && space.is_some();
@@ -1051,6 +1268,7 @@ fn session(
             }
             let moving = moving
                 || popup.as_ref().is_some_and(menu::Popup::animating)
+                || card.as_ref().is_some_and(flyout::Popup::animating)
                 || (surface.app.animating() && (show || probe));
             if moving != high_resolution {
                 if moving {

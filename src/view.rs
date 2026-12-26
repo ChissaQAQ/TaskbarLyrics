@@ -14,7 +14,7 @@ pub struct Lyrics {
     pub light: bool,
     pub limit: f32,
     pub visible: f32,
-    pub buttons: Option<f32>,
+    pub buttons: Option<(f32, usize)>,
     pub fill: bool,
     pub text: String,
     pub sub: String,
@@ -22,6 +22,8 @@ pub struct Lyrics {
     pub artist: String,
     pub hover: bool,
     pub paused: bool,
+    pub favorite_enabled: bool,
+    pub favorite: Option<bool>,
     pub panel: bool,
     pub button: Option<usize>,
     pub elapsed: u64,
@@ -144,23 +146,35 @@ impl Lyrics {
             0xffffff
         })
         .alpha(amount);
+        let liked = self.favorite == Some(true);
+        let heart = Color::hex(if self.light_surface() {
+            0xe83a4f
+        } else {
+            0xf55666
+        })
+        .alpha(amount);
         // MDL2 的图标占一个方格，基线取整时保持上下对称。
         let size = (14.67 * f.scale() * 0.5).round() * 2. / f.scale();
         let font = Font::mono(size);
         let cy = r.h * 0.5;
-        // 按三角形与竖线的笔画重心微调，暂停图标自身对称。
-        for (i, (glyph, optical)) in [
-            ("\u{e892}", -0.5),
-            if self.paused {
-                ("\u{e768}", 0.67)
+        let play = if self.paused {
+            ("\u{e768}", 0.67, color)
+        } else {
+            ("\u{e769}", 0., color)
+        };
+        let mut items: Vec<(&str, f32, Color)> = Vec::with_capacity(4);
+        if self.favorite_enabled {
+            items.push(if liked {
+                ("\u{eb52}", 0., heart)
             } else {
-                ("\u{e769}", 0.)
-            },
-            ("\u{e893}", 0.5),
-        ]
-        .iter()
-        .enumerate()
-        {
+                ("\u{eb51}", 0., color)
+            });
+        }
+        // 按三角形与竖线的笔画重心微调，暂停图标自身对称。
+        items.push(("\u{e892}", -0.5, color));
+        items.push(play);
+        items.push(("\u{e893}", 0.5, color));
+        for (i, (glyph, optical, ink)) in items.into_iter().enumerate() {
             let cx = x + 26. * (i as f32 + 0.5);
             if self.button == Some(i) {
                 let side = (r.h - 8.).clamp(0., 24.);
@@ -171,7 +185,7 @@ impl Lyrics {
                 )
             }
             let gx = cx - f.measure(font, glyph) * 0.5 + optical;
-            f.text(font, (gx, cy + size * 0.5), glyph, color, r);
+            f.text(font, (gx, cy + size * 0.5), glyph, ink, r);
         }
     }
     fn cover_zone(&self, f: &mut Frame, mask: Rect) {
@@ -504,11 +518,14 @@ impl App for Lyrics {
             inset
         };
         // 除按钮外至少能容下短标题，或两个全角字和省略号。
+        let btn_count = if self.favorite_enabled { 4 } else { 3 };
+        let btn_w = 26. * btn_count as f32;
+        let strip_full = btn_w + 18.;
         let controls = self.hover
             && self.cfg.show_controls
             && !self.title.is_empty()
-            && r.w - cover >= 96. + end + label_w.clamp(24., size * 3.);
-        let art_w = if controls { 96. } else { 0. };
+            && r.w - cover >= strip_full + end + label_w.clamp(24., size * 3.);
+        let art_w = if controls { strip_full } else { 0. };
         let info_w = if fixed && !self.hover {
             max_w
         } else {
@@ -558,11 +575,15 @@ impl App for Lyrics {
             let x = if right { edge } else { mask.x };
             self.cover_zone(f, Rect::new(x, 0., cover, r.h))
         }
-        let reveal = 96. * layers.slide;
+        let reveal = strip_full * layers.slide;
         let gap = if cover == 0. { 6. } else { 0. };
-        let buttons_x = if right { edge - gap - 78. } else { edge + gap };
+        let buttons_x = if right {
+            edge - gap - btn_w
+        } else {
+            edge + gap
+        };
         let text_shift = reveal + inset * (1. - layers.slide);
-        self.buttons = (controls && reveal >= 78.).then_some(buttons_x);
+        self.buttons = (controls && reveal >= btn_w).then_some((buttons_x, btn_count));
         let colors = self.colors();
         let line_h = (size * 1.3).ceil();
         let sub_h = (small * 1.3).ceil();
@@ -609,7 +630,7 @@ impl App for Lyrics {
         }
         if reveal > 0. {
             let strip_x = if right {
-                buttons_x + 78. - reveal
+                buttons_x + btn_w - reveal
             } else {
                 buttons_x
             };
