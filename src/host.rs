@@ -3,7 +3,7 @@ use crate::{
     desktop, menu,
 };
 use crate::{
-    media::Listener,
+    media::{Command, Listener},
     view::{LINE_MS, Surface},
 };
 use std::{
@@ -201,6 +201,18 @@ fn hit(x: f32, buttons: Option<f32>) -> Option<usize> {
     let dx = x - buttons?;
     (0.0..78.).contains(&dx).then_some((dx / 26.) as usize)
 }
+fn hit_progress(px: f32, py: f32, rail: Option<cpui::Rect>, h: f32) -> Option<f32> {
+    let r = rail?;
+    if r.w <= 1.
+        || py < (r.y - 5.).max(h - 9.)
+        || py > h + 2.
+        || px < r.x - 4.
+        || px > r.x + r.w + 4.
+    {
+        return None;
+    }
+    Some(((px - r.x) / r.w).clamp(0., 1.))
+}
 fn anchor(start: i32, end: i32, width: i32, align: &str) -> i32 {
     match align {
         "right" => end - width,
@@ -262,6 +274,45 @@ pub fn check() {
     assert_eq!(hit(184., Some(168.)), Some(0));
     assert_eq!(hit(246., Some(168.)), None);
     assert_eq!(hit(222., Some(168.)), Some(2));
+    let rail = Some(cpui::Rect::new(6., 44.5, 268., 2.));
+    assert_eq!(hit_progress(140., 24., rail, 48.), None);
+    assert!((hit_progress(140., 45., rail, 48.).unwrap() - 0.5).abs() < 0.01);
+    assert_eq!(hit_progress(2., 45., rail, 48.), Some(0.));
+    assert_eq!(hit_progress(278., 45., rail, 48.), Some(1.));
+    let mut s = Surface::new(280, 48, 1.);
+    s.app.light = true;
+    s.app.set(
+        "んなふうに きみとは終われない",
+        "和你不会就这样结束",
+        3000,
+        vec![],
+    );
+    s.app.song_duration = 200_000;
+    s.app.song_position = 100_000;
+    s.draw_at(0);
+    let r = s.app.progress_rail.expect("progress rail rendered");
+    let frame = s.pixels();
+    let row = (r.y + r.h * 0.5) as usize * 280;
+    let filled_a = frame[row + 50] >> 24;
+    let track_a = frame[row + 220] >> 24;
+    assert!(
+        filled_a > track_a && track_a >= 75,
+        "progress bar alpha {filled_a} vs {track_a}"
+    );
+    s.app.cfg.progress_track_opacity = 70;
+    s.draw_at(8);
+    let louder_track_a = s.pixels()[row + 220] >> 24;
+    assert!(louder_track_a > track_a);
+    s.app.cfg.progress_color_mode = "custom".into();
+    s.app.cfg.progress_color = "#0067C0".into();
+    s.app.cfg.progress_track_color = "#888888CC".into();
+    s.draw_at(12);
+    let custom_fill = s.pixels()[row + 50];
+    let custom_track_a = s.pixels()[row + 220] >> 24;
+    assert!((custom_fill & 0xff) > ((custom_fill >> 16) & 0xff) && custom_track_a >= 180);
+    s.app.cfg.show_progress = false;
+    s.draw_at(16);
+    assert!(s.app.progress_rail.is_none());
     assert_eq!(
         desktop::gap(1200, vec![(0, 100), (450, 750), (1100, 1200)], true),
         Some((756, 1094))
@@ -523,6 +574,7 @@ fn session(
         let mut popup: Option<menu::Popup> = None;
         let mut pressed = None;
         let mut drag = None;
+        let mut seeking: Option<f32> = None;
         let mut high_resolution = false;
         let mut restart = false;
         let mut fullscreen = false;
@@ -742,25 +794,48 @@ fn session(
                 if !locked && msg.hwnd == hwnd {
                     let mut p = POINT::default();
                     GetCursorPos(&mut p);
-                    let b = hit((msg.lParam as i16) as f32 / scale, v.buttons);
+                    let lx = (msg.lParam as i16) as f32 / scale;
+                    let ly = ((msg.lParam >> 16) as i16) as f32 / scale;
+                    let view_h = cy as f32 / scale;
+                    let prog = hit_progress(lx, ly, v.progress_rail, view_h);
+                    let b = if prog.is_some() {
+                        None
+                    } else {
+                        hit(lx, v.buttons)
+                    };
                     match msg.message {
                         WM_MBUTTONDOWN if !cfg.show_guide => {
                             if let Some(l) = &listener {
-                                let _ = l.controls.send(1);
+                                let _ = l.controls.send(Command::PlayPause);
                             } else {
                                 v.paused = !v.paused;
                                 dirty = true
                             }
                         }
                         WM_LBUTTONDOWN => {
-                            pressed = b;
-                            if b.is_none() && !transient {
+                            if let Some(ratio) = prog {
+                                seeking = Some(ratio);
+                                v.progress_hover = Some(ratio);
                                 SetCapture(hwnd);
-                                drag = Some((p, x, y));
+                                dirty = true;
+                            } else {
+                                pressed = b;
+                                if b.is_none() && !transient {
+                                    SetCapture(hwnd);
+                                    drag = Some((p, x, y));
+                                }
                             }
                         }
                         WM_MOUSEMOVE => {
-                            if let Some((origin, ox, oy)) = drag {
+                            if seeking.is_some()
+                                && let Some(rail) = v.progress_rail
+                                && rail.w > 1.
+                            {
+                                let ratio = ((lx - rail.x) / rail.w).clamp(0., 1.);
+                                seeking = Some(ratio);
+                                v.progress_hover = Some(ratio);
+                                dirty = true;
+                            } else if let Some((origin, ox, oy)) = drag {
                                 x = (ox + p.x - origin.x)
                                     .clamp(rect.left, rect.right - drawn_width);
                                 if !taskbar {
@@ -771,10 +846,23 @@ fn session(
                         }
                         WM_CAPTURECHANGED => {
                             drag = None;
-                            pressed = None
+                            pressed = None;
+                            seeking = None;
                         }
                         WM_LBUTTONUP => {
-                            if let Some((_, ox, oy)) = drag.take() {
+                            if let Some(ratio) = seeking.take() {
+                                ReleaseCapture();
+                                if v.song_duration > 0 {
+                                    let target =
+                                        (ratio as f64 * v.song_duration as f64).round() as u64;
+                                    if let Some(l) = &mut listener {
+                                        l.seek(target, v);
+                                    } else {
+                                        animation = Duration::from_millis(target);
+                                    }
+                                    dirty = true;
+                                }
+                            } else if let Some((_, ox, oy)) = drag.take() {
                                 ReleaseCapture();
                                 if x != ox || y != oy {
                                     if taskbar {
@@ -797,7 +885,11 @@ fn session(
                             }
                             if let Some(i) = pressed.take().filter(|&i| Some(i) == b && v.hover) {
                                 if let Some(l) = &listener {
-                                    let _ = l.controls.send(i);
+                                    let _ = l.controls.send(match i {
+                                        0 => Command::Prev,
+                                        1 => Command::PlayPause,
+                                        _ => Command::Next,
+                                    });
                                 } else {
                                     match i {
                                         1 => v.paused = !v.paused,
@@ -836,14 +928,27 @@ fn session(
                         let hit = WindowFromPoint(p);
                         hit == hwnd || hit == tray || IsChild(tray, hit) != 0
                     });
-                let button = if hover {
+                let prog_hover = if let Some(ratio) = seeking {
+                    Some(ratio)
+                } else if hover {
+                    hit_progress(
+                        (p.x - r.left) as f32 / scale,
+                        (p.y - r.top) as f32 / scale,
+                        v.progress_rail,
+                        cy as f32 / scale,
+                    )
+                } else {
+                    None
+                };
+                let button = if hover && prog_hover.is_none() {
                     hit((p.x - r.left) as f32 / scale, v.buttons)
                 } else {
                     None
                 };
-                dirty |= hover != v.hover || button != v.button;
+                dirty |= hover != v.hover || button != v.button || prog_hover != v.progress_hover;
                 v.hover = hover;
                 v.button = button;
+                v.progress_hover = prog_hover;
             }
             let now = Instant::now();
             if preview {

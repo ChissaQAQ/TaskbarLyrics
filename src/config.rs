@@ -87,6 +87,11 @@ pub struct Config {
     pub monitor: i32,
     pub locked: bool,
     pub show_cover: bool,
+    pub show_progress: bool,
+    pub progress_color_mode: String,
+    pub progress_color: String,
+    pub progress_track_color: String,
+    pub progress_track_opacity: i32,
     pub second_line: String,
     pub karaoke: bool,
     pub offset_ms: i32,
@@ -126,6 +131,11 @@ impl Default for Config {
             monitor: 0,
             locked: false,
             show_cover: true,
+            show_progress: true,
+            progress_color_mode: "auto".into(),
+            progress_color: "#0067C0".into(),
+            progress_track_color: "#8A8A8A".into(),
+            progress_track_opacity: 35,
             second_line: "translation".into(),
             karaoke: true,
             offset_ms: 0,
@@ -153,6 +163,7 @@ impl Config {
         cfg.font_size = cfg.font_size.clamp(8, 24);
         cfg.monitor = cfg.monitor.clamp(0, 15);
         cfg.offset_ms = cfg.offset_ms.clamp(-15000, 15000);
+        cfg.progress_track_opacity = cfg.progress_track_opacity.clamp(10, 100);
         cfg
     }
     pub fn save(&self) -> io::Result<()> {
@@ -164,12 +175,14 @@ impl Config {
     pub fn allows(&self, id: &str) -> bool {
         let id = id.to_lowercase();
         let cloud = id.contains("cloudmusic") || id.contains("netease");
+        let qq = crate::qqmusic::is_qqmusic(&id);
         !self
             .player_blocklist
             .iter()
             .any(|b| !b.trim().is_empty() && id.contains(&b.trim().to_lowercase()))
             && match self.player_source.as_str() {
                 "netease" => cloud,
+                "qqmusic" => qq,
                 "others" => !cloud,
                 _ => true,
             }

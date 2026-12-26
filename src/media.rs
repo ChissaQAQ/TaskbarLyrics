@@ -3,7 +3,8 @@ use crate::{
     art,
     config::Config,
     cover,
-    lyrics::{self, Cache, Key},
+    lyrics::{self, Cache, Key, TrackHint},
+    qqmusic,
     stats::{Recorder, Segment},
 };
 use std::sync::{
@@ -24,12 +25,19 @@ use windows::{
 };
 
 // 系统事件只唤醒读取线程。去重后最多积压一次刷新，轮询保留作兜底。
-const REFRESH: usize = usize::MAX;
+#[derive(Clone, Copy, Debug)]
+pub enum Command {
+    Refresh,
+    Prev,
+    PlayPause,
+    Next,
+    Seek(u64),
+}
 struct Watch(Session, Option<i64>, Option<i64>, Option<i64>);
 impl Watch {
     fn new(
         s: &Session,
-        wake: &Sender<usize>,
+        wake: &Sender<Command>,
         pending: &Arc<AtomicBool>,
         art_changed: Arc<AtomicBool>,
     ) -> Self {
@@ -38,7 +46,7 @@ impl Watch {
             let (tx, flag) = (wake.clone(), pending.clone());
             move || {
                 if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send(REFRESH);
+                    let _ = tx.send(Command::Refresh);
                 }
                 Ok(())
             }
@@ -78,7 +86,10 @@ struct Sample {
     cover: Option<Vec<u8>>,
     key: (String, String, String, u64),
     position: Option<u64>,
+    duration_ms: u64,
     timeline: Option<(u64, i64)>,
+    raw_reading: Option<qqmusic::Reading>,
+    waiting_handover: bool,
     playing: bool,
     at: Instant,
 }
@@ -88,6 +99,18 @@ impl Sample {
             .or(cache.album.as_deref())
             .unwrap_or_default()
     }
+    fn hint(&self) -> TrackHint {
+        TrackHint {
+            album: self.meta.al.clone(),
+            track_number: self.meta.tn,
+        }
+    }
+}
+fn utc_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 fn playing(s: &Session) -> bool {
     s.GetPlaybackInfo()
@@ -116,26 +139,39 @@ fn read(
         .ok_or_else(windows::core::Error::empty)?;
     let p = s.TryGetMediaPropertiesAsync()?.join()?;
     let t = s.GetTimelineProperties()?;
-    let pos = t.Position()?.Duration.max(0) as u64 / 10000;
-    let end = t.EndTime()?.Duration.max(0) as u64 / 10000000;
+    let start_100ns = t.StartTime().map_or(0, |d| d.Duration).max(0);
+    let pos = (t.Position()?.Duration.max(0) - start_100ns).max(0) as u64 / 10000;
+    let duration_ms = (t.EndTime()?.Duration.max(0) - start_100ns).max(0) as u64 / 10000;
+    let end = duration_ms / 1000;
     let info = s.GetPlaybackInfo()?;
     let active = info.PlaybackStatus()? == Status::Playing;
     let at = Instant::now();
     let updated = t.LastUpdatedTime()?.UniversalTime;
-    let position = if updated >= 126227808000000000 && (pos > 0 || end > 0) {
-        let utc = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let gap = utc.saturating_sub((updated as u64 - 116444736000000000) / 10000);
-        let cap = if end > 0 { end * 1000 } else { 3600000 };
-        Some(if active {
+    let (position, raw_reading) = if updated >= 126227808000000000 && (pos > 0 || duration_ms > 0) {
+        let updated_utc_ms = (updated as u64 - 116444736000000000) / 10000;
+        let utc = utc_now_ms();
+        let gap = utc.saturating_sub(updated_utc_ms);
+        let cap = if duration_ms > 0 {
+            duration_ms
+        } else {
+            3600000
+        };
+        let computed = if active {
             pos.saturating_add(gap).min(cap)
         } else {
-            pos
-        })
+            pos.min(cap)
+        };
+        (
+            Some(computed),
+            Some(qqmusic::Reading {
+                pos_ms: pos,
+                dur_ms: duration_ms,
+                updated_utc_ms,
+                updated_raw: updated,
+            }),
+        )
     } else {
-        None
+        (None, None)
     };
     let key = (
         s.SourceAppUserModelId()?.to_string(),
@@ -196,9 +232,12 @@ fn read(
             cover,
             key,
             position,
+            duration_ms,
             playing: active,
             at,
             timeline: position.map(|_| (pos, updated)),
+            raw_reading,
+            waiting_handover: false,
         },
         s,
     ))
@@ -225,6 +264,22 @@ impl Resume {
 fn same_track(a: &Key, b: &Key) -> bool {
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && (a.3 == b.3 || a.3 == 0 || b.3 == 0)
 }
+fn same_recording(a: &Sample, b: &Sample) -> bool {
+    if !same_track(&a.key, &b.key) {
+        return false;
+    }
+    if qqmusic::is_qqmusic(&a.key.0) {
+        let al_a = a.meta.al.trim();
+        let al_b = b.meta.al.trim();
+        if !al_a.is_empty() && !al_b.is_empty() && !al_a.eq_ignore_ascii_case(al_b) {
+            return false;
+        }
+        if a.meta.tn > 0 && b.meta.tn > 0 && a.meta.tn != b.meta.tn {
+            return false;
+        }
+    }
+    true
+}
 impl Sample {
     fn follow(&mut self, old: &Self) {
         if self.timeline.is_none() || self.timeline == old.timeline {
@@ -248,9 +303,11 @@ pub struct Listener {
     covers: cover::Display,
     serial: u64,
     fetched: Receiver<(u64, Key, Cache, Option<Vec<u8>>)>,
-    requests: Sender<(u64, Key, Config, bool)>,
+    requests: Sender<(u64, Key, TrackHint, Config, bool)>,
     refresh: bool,
-    pub controls: Sender<usize>,
+    pending_fetch: bool,
+    last_bar_px: f32,
+    pub controls: Sender<Command>,
     rx: Receiver<Option<Sample>>,
     current: Option<Sample>,
     cache: Cache,
@@ -260,7 +317,7 @@ pub struct Listener {
 }
 impl Listener {
     pub fn new(cfg: Config, probe: bool, resume: Resume) -> Self {
-        let (requests, work) = mpsc::channel::<(u64, Key, Config, bool)>();
+        let (requests, work) = mpsc::channel::<(u64, Key, TrackHint, Config, bool)>();
         let (results, fetched) = mpsc::channel();
         std::thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
@@ -270,13 +327,13 @@ impl Listener {
                 for pending in work.try_iter() {
                     request = pending
                 }
-                let (serial, key, c, force) = request;
+                let (serial, key, hint, c, force) = request;
                 let mut cache = lyrics::load(&key, &c);
                 if c.online
                     && (force
                         || cache.lines.is_empty()
                         || crate::config::now().saturating_sub(cache.at) > 2592000)
-                    && let Some(data) = lyrics::fetch(&key, &c)
+                    && let Some(data) = lyrics::fetch_with_hint(&key, &hint, &c)
                 {
                     lyrics::store(&key, &c, &data);
                     cache = data;
@@ -313,6 +370,12 @@ impl Listener {
             let art_changed = Arc::new(AtomicBool::new(false));
             let mut watch: Option<Watch> = None;
             let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut qq_tl = qqmusic::Timeline::default();
+            let mut last_playing = false;
+            let mut last_dur_ms = 0u64;
+            let mut last_source = String::new();
+            let mut fast_until: Option<Instant> = None;
+            let mut empty_polls = 0u32;
             loop {
                 if manager.is_none() {
                     manager = Manager::RequestAsync().and_then(|a| a.join()).ok();
@@ -327,8 +390,44 @@ impl Listener {
                     .ok()
                 });
                 let (sample, session) = match readout {
-                    Some((s, c)) => (Some(s), Some(c)),
-                    None => (None, None),
+                    Some((mut s, c)) => {
+                        empty_polls = 0;
+                        if qqmusic::is_qqmusic(&s.key.0) {
+                            qq_tl.select(&s.key.1, &s.key.2, &s.meta.al, s.meta.tn, s.at);
+                            if let Some((pos_ms, dur_ms)) =
+                                qq_tl.resolve(s.raw_reading, s.playing, s.at, utc_now_ms())
+                            {
+                                s.position = Some(pos_ms);
+                                s.duration_ms = dur_ms;
+                                s.key.3 = dur_ms / 1000;
+                                s.timeline =
+                                    Some((pos_ms, s.raw_reading.map_or(0, |r| r.updated_raw)));
+                                s.waiting_handover = false;
+                            } else if qq_tl.waiting_for_track(s.at) {
+                                s.waiting_handover = true;
+                                s.position = Some(0);
+                                s.duration_ms = 0;
+                                s.key.3 = 0;
+                                s.timeline = None;
+                            }
+                        } else {
+                            qq_tl.reset();
+                        }
+                        last_playing = s.playing;
+                        last_dur_ms = s.duration_ms;
+                        last_source = s.key.0.clone();
+                        (Some(s), Some(c))
+                    }
+                    None => {
+                        empty_polls = empty_polls.saturating_add(1);
+                        if empty_polls >= 6 {
+                            watch = None;
+                            manager = None;
+                            qq_tl.reset();
+                            empty_polls = 0;
+                        }
+                        (None, None)
+                    }
                 };
                 if session.as_ref() != watch.as_ref().map(|w| &w.0) {
                     watch = session
@@ -341,16 +440,75 @@ impl Listener {
                 if tx.send(sample).is_err() {
                     break;
                 }
-                match cmd.recv_timeout(Duration::from_millis(500)) {
-                    Ok(REFRESH) => pending.store(false, std::sync::atomic::Ordering::Relaxed),
-                    Ok(i) => {
-                        if let Some(s) = session {
-                            let _ = match i {
-                                0 => s.TrySkipPreviousAsync(),
-                                1 => s.TryTogglePlayPauseAsync(),
-                                _ => s.TrySkipNextAsync(),
+                let wait = if fast_until.is_some_and(|t| Instant::now() < t) {
+                    Duration::from_millis(120)
+                } else {
+                    fast_until = None;
+                    Duration::from_millis(500)
+                };
+                match cmd.recv_timeout(wait) {
+                    Ok(Command::Refresh) => {
+                        pending.store(false, std::sync::atomic::Ordering::Relaxed)
+                    }
+                    Ok(action) => {
+                        let qq_desktop = qqmusic::is_desktop(&last_source);
+                        fast_until = Some(Instant::now() + Duration::from_secs(1));
+                        match action {
+                            Command::Prev => {
+                                if !(qq_desktop && qqmusic::send_control(qqmusic::Control::Prev))
+                                    && let Some(s) = session
+                                {
+                                    let _ = s.TrySkipPreviousAsync().and_then(|a| a.join());
+                                }
                             }
-                            .and_then(|a| a.join());
+                            Command::Next => {
+                                if !(qq_desktop && qqmusic::send_control(qqmusic::Control::Next))
+                                    && let Some(s) = session
+                                {
+                                    let _ = s.TrySkipNextAsync().and_then(|a| a.join());
+                                }
+                            }
+                            Command::PlayPause => {
+                                let want_play = !last_playing;
+                                if qq_desktop {
+                                    let ctrl = if want_play {
+                                        qqmusic::Control::Play
+                                    } else {
+                                        qqmusic::Control::Pause
+                                    };
+                                    if !qqmusic::send_control(ctrl)
+                                        && let Some(s) = session
+                                    {
+                                        let _ = if want_play {
+                                            s.TryPlayAsync()
+                                        } else {
+                                            s.TryPauseAsync()
+                                        }
+                                        .and_then(|a| a.join());
+                                    }
+                                } else if let Some(s) = session {
+                                    let _ = s.TryTogglePlayPauseAsync().and_then(|a| a.join());
+                                }
+                            }
+                            Command::Seek(target_ms) => {
+                                let smtc_ok = session.as_ref().is_some_and(|s| {
+                                    s.TryChangePlaybackPositionAsync((target_ms * 10000) as i64)
+                                        .and_then(|a| a.join())
+                                        .unwrap_or(false)
+                                });
+                                if !smtc_ok && qq_desktop && last_dur_ms > 0 {
+                                    let _ = qqmusic::seek_uia(target_ms, last_dur_ms);
+                                }
+                                if qqmusic::is_qqmusic(&last_source) && last_dur_ms > 0 {
+                                    qq_tl.apply_seek(
+                                        target_ms,
+                                        last_dur_ms,
+                                        last_playing,
+                                        utc_now_ms(),
+                                    );
+                                }
+                            }
+                            Command::Refresh => {}
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -373,6 +531,8 @@ impl Listener {
             covers: cover::Display::default(),
             serial: 0,
             refresh: false,
+            pending_fetch: false,
+            last_bar_px: -1.,
             controls,
             rx,
             current: None,
@@ -400,11 +560,16 @@ impl Listener {
             line.tr = None;
         }
         if let Some(sample) = &self.current
+            && !sample.waiting_handover
             && (mode != "off" || self.cache.lines.is_empty())
         {
-            let _ = self
-                .requests
-                .send((self.serial, sample.key.clone(), self.cfg.clone(), false));
+            let _ = self.requests.send((
+                self.serial,
+                sample.key.clone(),
+                sample.hint(),
+                self.cfg.clone(),
+                false,
+            ));
         }
     }
     pub fn offset(&self) -> Option<i32> {
@@ -422,6 +587,25 @@ impl Listener {
     }
     pub fn reload(&mut self) {
         self.refresh = true
+    }
+    pub fn seek(&mut self, target_ms: u64, v: &mut Lyrics) {
+        let _ = self.controls.send(Command::Seek(target_ms));
+        if let Some(sample) = &mut self.current {
+            let cap = if sample.duration_ms > 0 {
+                sample.duration_ms
+            } else {
+                v.song_duration
+            };
+            let clamped = if cap > 0 {
+                target_ms.min(cap)
+            } else {
+                target_ms
+            };
+            sample.position = Some(clamped);
+            sample.at = Instant::now();
+            v.song_position = clamped;
+            self.last_bar_px = -1.;
+        }
     }
     pub fn position_ms(&self) -> Option<u64> {
         self.current.as_ref().map(|s| position(s, Instant::now()))
@@ -453,8 +637,12 @@ impl Listener {
                     self.resume.remember(old);
                     self.recorder.finish("none");
                     self.index = None;
+                    self.pending_fetch = false;
+                    self.last_bar_px = -1.;
                     v.title.clear();
                     v.artist.clear();
+                    v.song_position = 0;
+                    v.song_duration = 0;
                     v.set("等待系统媒体会话", "请打开播放器的系统媒体控件", 0, vec![]);
                     changed = true;
                 }
@@ -464,10 +652,11 @@ impl Listener {
             if self
                 .current
                 .as_ref()
-                .is_none_or(|old| !same_track(&old.key, &next.key))
+                .is_none_or(|old| !same_recording(old, &next))
             {
                 self.art_saved = false;
                 self.song_offset = 0;
+                self.last_bar_px = -1.;
                 if let Some(old) = self.current.take() {
                     self.covers
                         .clear(&mut v.cover, &old.key, old.album(&self.cache));
@@ -487,15 +676,24 @@ impl Listener {
                 let (_, title, artist, _duration) = &next.key;
                 self.cache = Cache::default();
                 self.serial = self.serial.wrapping_add(1);
-                let _ = self.requests.send((
-                    self.serial,
-                    next.key.clone(),
-                    self.cfg.clone(),
-                    self.refresh,
-                ));
-                self.refresh = false;
+                if next.waiting_handover {
+                    // QQ 音乐切歌交接期暂缓发搜词，等新歌真实时长到达后再查。
+                    self.pending_fetch = true;
+                } else {
+                    self.pending_fetch = false;
+                    let _ = self.requests.send((
+                        self.serial,
+                        next.key.clone(),
+                        next.hint(),
+                        self.cfg.clone(),
+                        self.refresh,
+                    ));
+                    self.refresh = false;
+                }
                 v.title = title.clone();
                 v.artist = artist.clone();
+                v.song_position = 0;
+                v.song_duration = next.duration_ms;
                 v.set(title, artist, 0, vec![]);
                 self.index = None;
                 changed = true;
@@ -503,10 +701,26 @@ impl Listener {
                 if old.playing != next.playing {
                     changed = true
                 }
-                next.follow(old);
+                if !next.waiting_handover {
+                    next.follow(old);
+                }
                 // 时长补报不改变已发请求的曲目标识，保留首个已知时长。
                 if next.key.3 == 0 {
                     next.key.3 = old.key.3;
+                }
+                if next.duration_ms == 0 {
+                    next.duration_ms = old.duration_ms;
+                }
+                if self.pending_fetch && !next.waiting_handover {
+                    self.pending_fetch = false;
+                    let _ = self.requests.send((
+                        self.serial,
+                        next.key.clone(),
+                        next.hint(),
+                        self.cfg.clone(),
+                        self.refresh,
+                    ));
+                    self.refresh = false;
                 }
             }
             if let Some(pic) = next.cover.take() {
@@ -560,17 +774,22 @@ impl Listener {
         let Some(sample) = &self.current else {
             return changed;
         };
-        if self.refresh {
-            let _ = self
-                .requests
-                .send((self.serial, sample.key.clone(), self.cfg.clone(), true));
+        if self.refresh && !sample.waiting_handover {
+            let _ = self.requests.send((
+                self.serial,
+                sample.key.clone(),
+                sample.hint(),
+                self.cfg.clone(),
+                true,
+            ));
             self.refresh = false
         }
-        let ms = display_ms(
-            position(sample, Instant::now()),
-            self.cfg.offset_ms,
-            self.song_offset,
-        );
+        let raw_pos = if sample.waiting_handover {
+            0
+        } else {
+            position(sample, Instant::now())
+        };
+        let ms = display_ms(raw_pos, self.cfg.offset_ms, self.song_offset);
         while let Ok((serial, key, cache, cover)) = self.fetched.try_recv() {
             if serial != self.serial || !same_track(&key, &sample.key) {
                 continue;
@@ -654,6 +873,35 @@ impl Listener {
             changed |= elapsed != v.elapsed
                 && elapsed.min(v.elapsed) < v.words.last().map_or(v.duration, |w| w.1);
             v.elapsed = elapsed;
+        }
+        let song_dur = if sample.waiting_handover {
+            0
+        } else if sample.duration_ms > 0 {
+            sample.duration_ms
+        } else if sample.key.3 > 0 {
+            sample.key.3 * 1000
+        } else {
+            self.cache.duration.unwrap_or(0) * 1000
+        };
+        let song_pos = if song_dur > 0 {
+            raw_pos.min(song_dur)
+        } else {
+            0
+        };
+        if v.song_duration != song_dur {
+            v.song_duration = song_dur;
+            v.song_position = song_pos;
+            self.last_bar_px = -1.;
+            changed = true;
+        } else {
+            v.song_position = song_pos;
+            if v.cfg.show_progress && song_dur > 0 {
+                let px = song_pos as f32 / song_dur as f32 * v.visible.max(120.);
+                if (px - self.last_bar_px).abs() >= 0.5 {
+                    self.last_bar_px = px;
+                    changed = true;
+                }
+            }
         }
         changed
     }
@@ -747,6 +995,8 @@ fn check_covers() {
         covers: Default::default(),
         serial: 0,
         refresh: false,
+        pending_fetch: false,
+        last_bar_px: -1.,
         controls: mpsc::channel().0,
         rx,
         current: None,
@@ -763,7 +1013,10 @@ fn check_covers() {
             cover: pic,
             meta: Segment::default(),
             position: None,
+            duration_ms: k.3 * 1000,
             timeline: None,
+            raw_reading: None,
+            waiting_handover: false,
             playing: false,
             at,
         }))
@@ -843,7 +1096,7 @@ fn check_covers() {
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "译文", 1350));
     listener.set_second_line("romaji");
-    let (id, _, cfg, force) = work.try_recv().unwrap();
+    let (id, _, _, cfg, force) = work.try_recv().unwrap();
     assert!(cfg.second_line == "romaji" && !force);
     results.send((id, a.clone(), data("romaji"), None)).unwrap();
     results
@@ -858,7 +1111,7 @@ fn check_covers() {
     listener.set_second_line("translation");
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "下一句", 1350));
-    let (id, _, _, _) = work.try_recv().unwrap();
+    let (id, _, _, _, _) = work.try_recv().unwrap();
     results.send((id, a.clone(), data("译文"), None)).unwrap();
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "译文", 1350));
@@ -882,15 +1135,20 @@ fn check_covers() {
     assert_eq!(v.text, "回家");
     assert_eq!(v.words, [(50, 280, 3), (280, 690, 6)]);
     listener.current.as_mut().unwrap().position = Some(87000);
+    listener.update(&mut v);
+    assert_eq!((v.song_position, v.song_duration), (87000, 180000));
 
     let mut resume = listener.into_resume();
     let sample = |key: &Key, secs| Sample {
         key: key.clone(),
         position: None,
+        duration_ms: key.3 * 1000,
         playing: true,
         at: at + Duration::from_secs(secs),
         meta: Segment::default(),
         timeline: None,
+        raw_reading: None,
+        waiting_handover: false,
         cover: None,
     };
     let mut next = sample(&a, 90);

@@ -437,6 +437,7 @@ impl Panel {
                         &mut c.player_source,
                         &[
                             ("auto", "自动选择"),
+                            ("qqmusic", "仅 QQ 音乐"),
                             ("netease", "仅网易云音乐"),
                             ("others", "其他播放器"),
                         ],
@@ -511,6 +512,50 @@ impl Panel {
                 });
                 group(ui, "布局", |ui| {
                     switch(ui, "专辑封面", "在歌词旁显示封面", &mut c.show_cover);
+                    ui.separator();
+                    switch(
+                        ui,
+                        "底部进度条",
+                        "在歌词条底部显示整首歌的播放进度，支持点击跳转",
+                        &mut c.show_progress,
+                    );
+                    if c.show_progress {
+                        ui.separator();
+                        select(
+                            ui,
+                            "进度条颜色",
+                            "跟随系统任务栏明暗或自定义已播放与底轨颜色",
+                            &mut c.progress_color_mode,
+                            &[("auto", "跟随系统"), ("custom", "自定义")],
+                        );
+                        if c.progress_color_mode == "custom" {
+                            ui.separator();
+                            input(
+                                ui,
+                                "已播放颜色",
+                                "#RRGGBB 或 #RRGGBBAA",
+                                &mut c.progress_color,
+                            );
+                            ui.separator();
+                            input(
+                                ui,
+                                "底轨颜色",
+                                "#RRGGBB 或 #RRGGBBAA",
+                                &mut c.progress_track_color,
+                            );
+                        } else {
+                            ui.separator();
+                            number(
+                                ui,
+                                "底轨浓度",
+                                "未播放进度轨道的不透明度（%），数值越大越清晰",
+                                &mut c.progress_track_opacity,
+                                10,
+                                100,
+                                5,
+                            );
+                        }
+                    }
                     ui.separator();
                     switch(
                         ui,
@@ -589,7 +634,7 @@ impl Panel {
                     row(
                         ui,
                         "歌词来源",
-                        "联网时按顺序查询网易云音乐、QQ 音乐和 LRCLIB，逐字歌词来自酷狗。",
+                        "播放 QQ 音乐时优先查询 QQ 音乐原生 QRC 逐字歌词（含译文/罗马音）；其他播放器按顺序查询网易云、QQ 音乐和 LRCLIB，缺少逐字数据时由酷狗补齐。",
                         |_| {},
                     );
                 });

@@ -45,13 +45,21 @@ pub struct Cache {
     pub id: Option<String>,
     #[serde(rename = "Ars")]
     pub artists: Option<Vec<[String; 2]>>,
+    #[serde(rename = "Dur")]
+    pub duration: Option<u64>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct TrackHint {
+    pub album: String,
+    pub track_number: i32,
 }
 pub type Key = (String, String, String, u64);
-fn filename(k: &Key, dur: u64, karaoke: bool, sub: &str) -> String {
+fn filename(k: &Key, dur: u64, karaoke: bool, sub: &str, qq_native: bool) -> String {
+    let prefix = if qq_native { "v15|qq" } else { "v14" };
     format!(
         "{}.json",
         hash(&format!(
-            "v14|{}|{}|{dur}|{}|{sub}",
+            "{prefix}|{}|{}|{dur}|{}|{sub}",
             k.1, k.2, karaoke as u8
         ))
     )
@@ -60,52 +68,60 @@ fn dir() -> PathBuf {
     home().join("lyrics-cache")
 }
 pub fn load(k: &Key, c: &Config) -> Cache {
+    let qq_native = crate::qqmusic::is_qqmusic(&k.0);
     let mut stale = None;
     let mut fallback = None;
-    for base in std::iter::once(dir()).chain(
-        crate::config::legacy(true)
-            .into_iter()
-            .map(|p| p.join("lyrics-cache")),
-    ) {
-        for dur in [k.3, 0] {
-            for karaoke in [c.karaoke, !c.karaoke] {
-                for sub in ["translation", "romaji", "off"] {
-                    if fallback.is_some() && sub != c.second_line {
-                        continue;
-                    }
-                    let path = base.join(filename(k, dur, karaoke, sub));
-                    if !fs::metadata(&path).is_ok_and(|m| m.len() < 4 * 1024 * 1024) {
-                        continue;
-                    }
-                    if let Ok(bytes) = fs::read(path)
-                        && let Ok(mut data) = serde_json::from_slice::<Cache>(&bytes)
-                        && !data.lines.is_empty()
-                        && data.lines.windows(2).all(|w| w[0].ms <= w[1].ms)
-                        && data.lines.iter().all(|l| l.t.len() < 4096)
-                    {
-                        trim_line_edges(&mut data.lines, &mut data.rows);
-                        if sub != c.second_line {
-                            // 其他模式只能复用原文，不能把无副行的缓存当成已命中译文。
-                            for l in &mut data.lines {
-                                l.tr = None;
-                            }
-                            if c.second_line != "off" {
-                                data.at = 0;
-                            }
-                            fallback = Some(data);
+    let modes: &[bool] = if qq_native {
+        if c.online { &[true] } else { &[true, false] }
+    } else {
+        &[false]
+    };
+    for &native in modes {
+        for base in std::iter::once(dir()).chain(
+            crate::config::legacy(true)
+                .into_iter()
+                .map(|p| p.join("lyrics-cache")),
+        ) {
+            for dur in [k.3, 0] {
+                for karaoke in [c.karaoke, !c.karaoke] {
+                    for sub in ["translation", "romaji", "off"] {
+                        if fallback.is_some() && sub != c.second_line {
                             continue;
                         }
-                        if now().saturating_sub(data.at) < 30 * 86400 {
-                            return data;
+                        let path = base.join(filename(k, dur, karaoke, sub, native));
+                        if !fs::metadata(&path).is_ok_and(|m| m.len() < 4 * 1024 * 1024) {
+                            continue;
                         }
-                        if stale.is_none() {
-                            stale = Some(data)
+                        if let Ok(bytes) = fs::read(path)
+                            && let Ok(mut data) = serde_json::from_slice::<Cache>(&bytes)
+                            && !data.lines.is_empty()
+                            && data.lines.windows(2).all(|w| w[0].ms <= w[1].ms)
+                            && data.lines.iter().all(|l| l.t.len() < 4096)
+                        {
+                            trim_line_edges(&mut data.lines, &mut data.rows);
+                            if sub != c.second_line {
+                                // 其他模式只能复用原文，不能把无副行的缓存当成已命中译文。
+                                for l in &mut data.lines {
+                                    l.tr = None;
+                                }
+                                if c.second_line != "off" {
+                                    data.at = 0;
+                                }
+                                fallback = Some(data);
+                                continue;
+                            }
+                            if now().saturating_sub(data.at) < 30 * 86400 {
+                                return data;
+                            }
+                            if stale.is_none() {
+                                stale = Some(data)
+                            }
                         }
                     }
                 }
-            }
-            if k.3 == 0 {
-                break;
+                if k.3 == 0 {
+                    break;
+                }
             }
         }
     }
@@ -115,7 +131,8 @@ pub fn store(k: &Key, c: &Config, d: &Cache) {
     if d.lines.is_empty() {
         return;
     }
-    let path = dir().join(filename(k, k.3, c.karaoke, &c.second_line));
+    let qq_native = crate::qqmusic::is_qqmusic(&k.0);
+    let path = dir().join(filename(k, k.3, c.karaoke, &c.second_line, qq_native));
     if let Ok(bytes) = serde_json::to_vec(d)
         && write(&path, &bytes).is_ok()
     {
@@ -139,24 +156,12 @@ pub fn store(k: &Key, c: &Config, d: &Cache) {
         }
     }
 }
-pub fn norm(s: &str) -> String {
-    let t: String = s
-        .chars()
-        .map(|c| {
-            if ('！'..='～').contains(&c) {
-                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if t.is_ascii() {
-        return t;
+pub fn to_simplified(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
     }
     use windows_sys::Win32::Globalization::*;
-    let wide: Vec<_> = t.encode_utf16().collect();
+    let wide: Vec<_> = s.encode_utf16().collect();
     let mut dest = vec![0; wide.len() * 2];
     let n = unsafe {
         LCMapStringW(
@@ -171,8 +176,26 @@ pub fn norm(s: &str) -> String {
     if n > 0 {
         String::from_utf16_lossy(&dest[..n as usize])
     } else {
-        t
+        s.to_owned()
     }
+}
+pub fn norm(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if ('！'..='～').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    to_simplified(&t)
+}
+pub fn is_credit(text: &str) -> bool {
+    credit(text)
 }
 fn credit(text: &str) -> bool {
     let Some((head, _)) = text.split_once([':', '：']) else {
@@ -228,7 +251,7 @@ fn edge_space(c: char) -> bool {
 
 // 分句后，分隔符可能单独占一个词，也可能粘在首尾词上。
 // 正文和逐字文本须保持一致，否则播放时无法按字节位置高亮。
-fn trim_line_edges(lines: &mut [Line], rows: &mut [Row]) {
+pub fn trim_line_edges(lines: &mut [Line], rows: &mut [Row]) {
     fn trim_start(s: &mut String) {
         let n = s.len() - s.trim_start_matches(edge_space).len();
         if n > 0 {
@@ -550,7 +573,7 @@ fn strval(v: &Value) -> String {
         .or_else(|| v.as_u64().map(|n| n.to_string()))
         .unwrap_or_default()
 }
-fn score(k: &Key, name: &str, artist: &str, dur: u64) -> Option<i32> {
+pub fn score(k: &Key, name: &str, artist: &str, dur: u64) -> Option<i32> {
     let a = norm(&k.1);
     let b = norm(name);
     if a.is_empty() || b.is_empty() || k.3 > 0 && dur > 0 && k.3.abs_diff(dur) > 20 {
@@ -679,11 +702,11 @@ fn songs(k: &Key, c: &Config, qq: bool) -> Option<Cache> {
                 / 1000
         };
         if let Some(sc) = score(k, &name, &names, dur) {
-            candidates.push((sc, v, refs));
+            candidates.push((sc, v, refs, dur));
         }
     }
     candidates.sort_by_key(|x| -x.0);
-    for (_, v, refs) in candidates.into_iter().take(3) {
+    for (_, v, refs, dur) in candidates.into_iter().take(3) {
         let id = escape(&strval(&v[if qq { "songmid" } else { "id" }]));
         if id.is_empty() {
             continue;
@@ -731,42 +754,59 @@ fn songs(k: &Key, c: &Config, qq: bool) -> Option<Cache> {
             cover,
             artists: Some(refs),
             id: Some(format!("{src}:{id}")),
+            duration: (dur > 0).then_some(dur),
             ..Default::default()
         });
     }
     None
 }
+fn fetch_lrclib(k: &Key) -> Option<Cache> {
+    let mut url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        escape(&k.1),
+        escape(&k.2)
+    );
+    if k.3 > 0 {
+        url.push_str(&format!("&duration={}", k.3))
+    }
+    let d = query(&url)?;
+    Some(Cache {
+        lines: lrc(d["syncedLyrics"].as_str()?),
+        id: Some(format!("lrc:{}", strval(&d["id"]))),
+        src: "lrclib".into(),
+        album: d["albumName"].as_str().map(str::to_owned),
+        duration: d["duration"].as_f64().map(|v| v.round() as u64),
+        ..Default::default()
+    })
+}
 pub fn fetch(k: &Key, c: &Config) -> Option<Cache> {
+    fetch_with_hint(k, &TrackHint::default(), c)
+}
+pub fn fetch_with_hint(k: &Key, hint: &TrackHint, c: &Config) -> Option<Cache> {
     if !c.online || k.1.trim().is_empty() {
         return None;
     }
-    let mut result = songs(k, c, false)
-        .or_else(|| songs(k, c, true))
-        .or_else(|| {
-            let mut url = format!(
-                "https://lrclib.net/api/get?track_name={}&artist_name={}",
-                escape(&k.1),
-                escape(&k.2)
-            );
-            if k.3 > 0 {
-                url.push_str(&format!("&duration={}", k.3))
-            }
-            let d = query(&url)?;
-            Some(Cache {
-                lines: lrc(d["syncedLyrics"].as_str()?),
-                id: Some(format!("lrc:{}", strval(&d["id"]))),
-                src: "lrclib".into(),
-                album: d["albumName"].as_str().map(str::to_owned),
-                ..Default::default()
-            })
-        })?;
+    let prefer_qq = crate::qqmusic::is_qqmusic(&k.0);
+    let mut result = if prefer_qq {
+        crate::qqmusic::fetch_lyrics(k, hint, c)
+            .or_else(|| songs(k, c, false))
+            .or_else(|| fetch_lrclib(k))
+    } else {
+        songs(k, c, false)
+            .or_else(|| crate::qqmusic::fetch_lyrics(k, hint, c))
+            .or_else(|| fetch_lrclib(k))
+    }?;
     if result.lines.is_empty() {
         return None;
     }
     if c.karaoke
+        && result.rows.is_empty()
         && let Some(rows) = kugou(k)
     {
         result.rows = attach(&mut result.lines, rows);
+    }
+    if !c.karaoke {
+        result.rows.clear();
     }
     result.at = now();
     Some(result)
@@ -777,15 +817,17 @@ pub fn online_check(path: &std::path::Path) {
         ..Default::default()
     };
     let mut report = vec![];
-    for (title, artist, duration) in [
-        ("晴天", "周杰伦", 269),
-        ("Lemon", "米津玄師", 255),
-        ("Yellow", "Coldplay", 267),
+    for (source, title, artist, duration) in [
+        ("fixture", "晴天", "周杰伦", 269),
+        ("fixture", "Lemon", "米津玄師", 255),
+        ("fixture", "Yellow", "Coldplay", 267),
+        ("Tencent.QQMusic", "晴天", "周杰伦", 269),
+        ("Tencent.QQMusic", "Lemon", "米津玄師", 256),
     ] {
-        let k = ("fixture".into(), title.into(), artist.into(), duration);
+        let k = (source.into(), title.into(), artist.into(), duration);
         let start = std::time::Instant::now();
         let data = fetch(&k, &c).unwrap_or_default();
-        report.push(serde_json::json!({"song":title,"provider":data.src,"lines":data.lines.len(),"translated":data.lines.iter().filter(|l|l.tr.is_some()).count(),"timed":data.rows.len(),"ms":start.elapsed().as_millis()}));
+        report.push(serde_json::json!({"source":source,"song":title,"provider":data.src,"lines":data.lines.len(),"translated":data.lines.iter().filter(|l|l.tr.is_some()).count(),"timed":data.rows.len(),"ms":start.elapsed().as_millis()}));
         let _ = std::fs::write(path, serde_json::to_vec(&report).unwrap());
     }
 }
@@ -861,7 +903,53 @@ pub fn check() {
         assert_eq!(result.src, src);
         assert_eq!(result.lines[0].tr.as_deref(), sub);
     }
+    // 播放 QQ 音乐时应优先走 QQ 桌面曲库 + 原生 QRC 逐字（优先于网易云）
+    let qq_hint = TrackHint {
+        album: "Sky".into(),
+        track_number: 3,
+    };
+    let qq_res = fetch_with_hint(
+        &(
+            "Tencent.QQMusic".into(),
+            "QQNative".into(),
+            "Cloud".into(),
+            200,
+        ),
+        &qq_hint,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(qq_res.src, "qq");
+    assert_eq!(qq_res.lines[0].t, "星光落");
+    assert_eq!(qq_res.lines[0].tr.as_deref(), Some("Starlight falls"));
+    assert_eq!(qq_res.rows.len(), 2);
+    assert_eq!(qq_res.rows[0].w.len(), 3);
     cfg.second_line = "romaji".into();
+    let qq_roma = fetch_with_hint(
+        &(
+            "Tencent.QQMusic".into(),
+            "QQNative".into(),
+            "Cloud".into(),
+            200,
+        ),
+        &qq_hint,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(qq_roma.lines[0].tr.as_deref(), Some("xing guang luo"));
+    // 非 QQ 播放器播同名曲时仍保持网易云优先
+    let ne_res = fetch_with_hint(
+        &(
+            "cloudmusic.exe".into(),
+            "QQNative".into(),
+            "Cloud".into(),
+            200,
+        ),
+        &qq_hint,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(ne_res.src, "ne");
     assert_eq!(
         fetch(
             &("test".into(), "Netease".into(), "Cloud".into(), 200),

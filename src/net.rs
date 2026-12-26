@@ -17,15 +17,21 @@ impl Drop for Handle {
 fn checked(p: *mut c_void) -> Option<Handle> {
     (!p.is_null()).then_some(Handle(p))
 }
-pub fn get(url: &str) -> Option<Vec<u8>> {
+fn request(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
-    let update = host == "github.com"
+    let update = method == "GET"
+        && host == "github.com"
         && path.starts_with("ChissaQAQ/TaskbarLyrics/releases/download/")
         && path.ends_with("/TaskbarLyrics.exe");
     let referer = match host {
         "github.com" if update => "",
         "music.163.com" => "https://music.163.com/",
-        "c.y.qq.com" => "https://y.qq.com/portal/player.html",
+        "c.y.qq.com" | "u.y.qq.com" => "https://y.qq.com/portal/player.html",
         "api.github.com"
         | "lrclib.net"
         | "mobilecdn.kugou.com"
@@ -50,7 +56,7 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
         let conn = checked(WinHttpConnect(sess.0, wide(host).as_ptr(), 443, 0))?;
         let req = checked(WinHttpOpenRequest(
             conn.0,
-            w!("GET"),
+            wide(method).as_ptr(),
             wide(&format!("/{path}")).as_ptr(),
             null(),
             wide(referer).as_ptr(),
@@ -68,7 +74,16 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
         {
             return None;
         }
-        if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
+        let header_wide = content_type.map(|ct| wide(&format!("Content-Type: {ct}\r\n")));
+        let (hdr_ptr, hdr_len) = match &header_wide {
+            Some(h) => (h.as_ptr(), (h.len() - 1) as u32),
+            None => (null(), 0),
+        };
+        let (body_ptr, body_len) = match body {
+            Some(b) => (b.as_ptr() as *mut c_void, b.len() as u32),
+            None => (null_mut(), 0),
+        };
+        if WinHttpSendRequest(req.0, hdr_ptr, hdr_len, body_ptr, body_len, body_len, 0) == 0
             || WinHttpReceiveResponse(req.0, null_mut()) == 0
         {
             return None;
@@ -104,14 +119,64 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
         }
     }
 }
+pub fn get(url: &str) -> Option<Vec<u8>> {
+    request("GET", url, None, None)
+}
+pub fn post(url: &str, content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    if FIXTURES.load(std::sync::atomic::Ordering::Relaxed) {
+        let payload = std::str::from_utf8(body).unwrap_or("");
+        if url.contains("u.y.qq.com/cgi-bin/musicu.fcg") && payload.contains("QQNative") {
+            let v = serde_json::json!({
+                "code": 0,
+                "req": {
+                    "code": 0,
+                    "data": {
+                        "body": {
+                            "song": {
+                                "list": [{
+                                    "id": 99001,
+                                    "mid": "QQNAT01",
+                                    "title": "QQNative",
+                                    "name": "QQNative",
+                                    "interval": 200,
+                                    "index_album": 3,
+                                    "singer": [{"name": "Cloud", "title": "Cloud", "mid": "S01"}],
+                                    "album": {"name": "Sky", "title": "Sky", "mid": "ALB01"}
+                                }]
+                            }
+                        }
+                    }
+                }
+            });
+            return Some(v.to_string().into_bytes());
+        }
+        if url.contains("lyric_download.fcg") && payload.contains("musicid=99001") {
+            let xml = crate::qqmusic::fixture_qrc_xml();
+            return Some(xml.into_bytes());
+        }
+        return None;
+    }
+    request("POST", url, Some(content_type), Some(body))
+}
+pub fn post_json(url: &str, body: &Value) -> Option<Value> {
+    let raw = post(url, "application/json", body.to_string().as_bytes())?;
+    serde_json::from_slice(&raw).ok()
+}
 // 进程内离线自测只使用固定应答。即使缺失夹具也不允许联网。
 pub static FIXTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn query(url: &str) -> Option<Value> {
     if FIXTURES.load(std::sync::atomic::Ordering::Relaxed) {
         use serde_json::json;
-        if url.contains("music.163.com/api/search") && url.contains("Netease") {
+        if url.contains("music.163.com/api/search")
+            && (url.contains("Netease") || url.contains("QQNative"))
+        {
+            let name = if url.contains("QQNative") {
+                "QQNative"
+            } else {
+                "Netease"
+            };
             return Some(
-                json!({"result":{"songs":[{"id":25,"name":"Netease","artists":[{"id":42,"name":"Cloud"}],"duration":200000}]}}),
+                json!({"result":{"songs":[{"id":25,"name":name,"artists":[{"id":42,"name":"Cloud"}],"duration":200000}]}}),
             );
         }
         if url.contains("song/lyric?") {

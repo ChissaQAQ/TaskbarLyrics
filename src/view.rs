@@ -26,6 +26,10 @@ pub struct Lyrics {
     pub button: Option<usize>,
     pub elapsed: u64,
     pub duration: u64,
+    pub song_position: u64,
+    pub song_duration: u64,
+    pub progress_rail: Option<Rect>,
+    pub progress_hover: Option<f32>,
     // 每个词的起止时间和末尾 UTF-8 偏移，换句时更新。
     pub words: Vec<(u64, u64, usize)>,
     stops: Vec<f32>,
@@ -62,6 +66,9 @@ impl Lyrics {
             self.set(lines[i], lines[(i + 1) % lines.len()], LINE_MS, vec![]);
         }
         self.elapsed = ms % LINE_MS;
+        let total = LINE_MS * lines.len() as u64;
+        self.song_duration = total;
+        self.song_position = ms % total;
     }
     pub fn animating(&self) -> bool {
         self.motion.moving()
@@ -324,6 +331,111 @@ impl Lyrics {
             );
         }
     }
+    fn parse_color(code: &str, fallback_rgb: u32, fallback_alpha: f32) -> Color {
+        let hex = code.trim().trim_start_matches('#');
+        match hex.len() {
+            6 => u32::from_str_radix(hex, 16)
+                .map(|v| Color::hex(v & 0xffffff).alpha(fallback_alpha))
+                .unwrap_or_else(|_| Color::hex(fallback_rgb).alpha(fallback_alpha)),
+            8 => u32::from_str_radix(hex, 16)
+                .map(|v| Color::hex((v >> 8) & 0xffffff).alpha((v & 0xff) as f32 / 255.))
+                .unwrap_or_else(|_| Color::hex(fallback_rgb).alpha(fallback_alpha)),
+            _ => Color::hex(fallback_rgb).alpha(fallback_alpha),
+        }
+    }
+    fn progress_colors(&self, colors: (Color, Color), hovered: bool) -> (Color, Color, Color) {
+        if self.cfg.progress_color_mode == "custom" {
+            let track = Self::parse_color(&self.cfg.progress_track_color, 0x8a8a8a, 1.);
+            let base_fill = Self::parse_color(&self.cfg.progress_color, 0x0067c0, 1.);
+            let fill = if !hovered && self.paused {
+                Color {
+                    a: base_fill.a * 0.6,
+                    ..base_fill
+                }
+            } else {
+                base_fill
+            };
+            let preview = Color {
+                a: (base_fill.a * 0.35).clamp(0.15, 0.5),
+                ..base_fill
+            };
+            (track, fill, preview)
+        } else {
+            let track_alpha = (self.cfg.progress_track_opacity.clamp(10, 100) as f32) / 100.;
+            let track_rgb = if self.light_surface() {
+                0x000000
+            } else {
+                0xffffff
+            };
+            let track = Color::hex(track_rgb).alpha(track_alpha);
+            let fill_alpha = if hovered {
+                0.96
+            } else if self.paused {
+                0.55
+            } else {
+                0.88
+            };
+            (track, colors.0.alpha(fill_alpha), colors.0.alpha(0.32))
+        }
+    }
+    fn progress_bar(&mut self, f: &mut Frame, r: Rect, mask: Rect, colors: (Color, Color)) {
+        self.progress_rail = None;
+        if !self.cfg.show_progress || self.song_duration == 0 || mask.w < 48. || r.h < 24. {
+            return;
+        }
+        let pad = if self.panel { 8. } else { 6. };
+        let bar_w = (mask.w - pad * 2.).max(0.);
+        if bar_w < 24. {
+            return;
+        }
+        let hovered = self.progress_hover.is_some();
+        let bar_h = if hovered { 3. } else { 2. };
+        let bar_x = mask.x + pad;
+        let bar_y = if self.panel {
+            r.h - bar_h - 2.
+        } else {
+            r.h - bar_h - 1.5
+        };
+        let radius = bar_h * 0.5;
+        let track = Rect::new(bar_x, bar_y, bar_w, bar_h);
+        self.progress_rail = Some(track);
+        let (track_color, fill_color, preview_color) = self.progress_colors(colors, hovered);
+        // 轨道底色：明暗任务栏自适应或按用户配置显示。
+        f.rounded(track, radius, track_color);
+        if let Some(hr) = self.progress_hover {
+            let hw = (bar_w * hr.clamp(0., 1.)).clamp(0., bar_w);
+            if hw >= 0.5 {
+                f.rounded(
+                    Rect::new(bar_x, bar_y, hw, bar_h),
+                    radius.min(hw * 0.5),
+                    preview_color,
+                );
+            }
+        }
+        let ratio = (self.song_position as f32 / self.song_duration as f32).clamp(0., 1.);
+        let fill_w = (bar_w * ratio).clamp(0., bar_w);
+        if fill_w >= 0.5 {
+            f.rounded(
+                Rect::new(bar_x, bar_y, fill_w, bar_h),
+                radius.min(fill_w * 0.5),
+                fill_color,
+            );
+        }
+        if let Some(hr) = self.progress_hover {
+            let dot = bar_h + 2.;
+            let cx = bar_x + bar_w * hr.clamp(0., 1.);
+            f.rounded(
+                Rect::new(
+                    (cx - dot * 0.5).clamp(bar_x, bar_x + bar_w - dot),
+                    bar_y + (bar_h - dot) * 0.5,
+                    dot,
+                    dot,
+                ),
+                dot * 0.5,
+                fill_color,
+            );
+        }
+    }
     fn sung(&mut self, f: &mut Frame, font: Font) -> f32 {
         if self.stops.is_empty() {
             for &(_, _, end) in &self.words {
@@ -506,6 +618,7 @@ impl App for Lyrics {
         }
         if layers.lyrics <= 0. {
             self.motion.pose = Pose::default();
+            self.progress_bar(f, r, mask, colors);
             return;
         }
         let sung = self.sung(f, font);
@@ -653,6 +766,7 @@ impl App for Lyrics {
             colors,
             layers.lyrics,
         );
+        self.progress_bar(f, r, mask, colors);
     }
 }
 
