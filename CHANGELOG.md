@@ -1,5 +1,13 @@
 # 更新日志
 
+## [2.0.1](https://github.com/ChissaQAQ/TaskbarLyrics/releases/tag/v2.0.1) · 正式版 · 2026-12-29
+
+- 新增首次使用引导，支持预览停靠位置、检测播放器、选择在线搜词和开机自启动。可从「设置 → 关于」重新打开。
+- 优化任务栏自动避让、切歌和封面过渡，减少打开开始菜单时歌词栏与图标重叠、切歌时歌词栏短暂消失的情况。
+- 改进媒体识别和歌词匹配，过滤启动器网页标题，减少快速切歌时误用旧歌词和封面的情况。
+- 听歌统计新增最近播放，分享图不包含这份列表。新增本地诊断日志，可在「设置 → 关于」打开。
+- 采纳 [@PoseidonLi0514](https://github.com/PoseidonLi0514) 在 [#2](https://github.com/ChissaQAQ/TaskbarLyrics/pull/2) 中的部分贡献，改进 QQ 音乐会话识别、播放控制、搜词匹配及切歌和暂停时的时间轴处理。**QQ 音乐适配已通过离线测试，尚未使用 QQ 音乐客户端实机验证。**
+
 ## [2.0.0](https://github.com/ChissaQAQ/TaskbarLyrics/releases/tag/v2.0.0) · 正式版 · 2026-12-17
 
 - 任务栏歌词正式迁移至 Rust 和 CPUI。Windows 11 x64 可直接运行，无需安装 .NET。

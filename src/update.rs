@@ -272,6 +272,12 @@ pub fn test(dir: &Path) -> io::Result<()> {
         "v2.0.0"
     );
     assert!(select(&list, version("2.0.0").unwrap()).is_none());
+    let stable = [release("v2.0.1", false)];
+    assert_eq!(
+        select(&stable, version("2.0.0").unwrap()).unwrap().tag,
+        "v2.0.1"
+    );
+    assert!(select(&stable, version("2.0.1").unwrap()).is_none());
     let mut bad = release("v2.0.1", false);
     bad["assets"][0]["browser_download_url"] = "https://example.org/a".into();
     assert!(select(&[bad], version("2.0.0").unwrap()).is_none());
