@@ -115,7 +115,10 @@ fn button_samples(dir: &Path) {
             for (i, paused) in [(0, false), (1, false), (2, false), (1, true)] {
                 s.app.paused = paused;
                 s.app.button = Some(i);
-                let frame = s.draw_at(400);
+                if paused {
+                    s.draw_at(400);
+                }
+                let frame = s.draw_at(if paused { 600 } else { 400 });
                 let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
                 let cx = (bx + 13. + 26. * i as f32) * scale;
                 let cy = h as f32 * 0.5;
@@ -183,6 +186,129 @@ fn button_samples(dir: &Path) {
     )
     .unwrap();
 }
+fn demo_art() -> Vec<u8> {
+    let mut art = vec![];
+    for y in 0..96 {
+        for x in 0..96 {
+            let sky = [88 + y, 112 + y, 200, 255];
+            let color = if (x as i32 - 63).pow(2) + (y as i32 - 32).pow(2) < 12 * 12 {
+                [255, 226, 173, 255]
+            } else if y as i32 > 77 - (x as i32 - 40).abs() / 3 {
+                [36, 52, 98, 255]
+            } else if y as i32 > 47 + (x as i32 - 30).abs() / 2 {
+                [72, 92, 151, 255]
+            } else {
+                sky
+            };
+            art.extend(color);
+        }
+    }
+    art
+}
+// 真实歌词图层和定位采样分开保存，合成时能逐帧检查图标区与窗口的交集。
+fn glide_samples(dir: &Path) {
+    let mut s = Surface::new(328, 48, 1.);
+    s.app.fill = true;
+    s.app.cfg.show_cover = true;
+    s.app.cfg.auto_align = "left".into();
+    s.app.cover = Some(demo_art());
+    s.app.set(TOP, NEXT, 0, vec![]);
+    save(dir, "glide.bgra", s.draw_at(0));
+    let mut glide = crate::motion::Glide::default();
+    let mut rows = String::new();
+    let mut x = 562;
+    for count in [5, 3, 5, 14, 5] {
+        let gap = if count == 14 {
+            (16, 350)
+        } else {
+            (362 + 40 * count, 944)
+        };
+        glide.begin(0, x, gap.0, 328, 1., 255);
+        for ms in (0..=280).step_by(20) {
+            let f = glide.frame(ms, gap.0, 328, gap);
+            assert!(f.x >= gap.0 && f.x + f.width <= gap.1);
+            rows.push_str(&format!(
+                "{count} {} {} {} {}\n",
+                f.x, f.source, f.width, f.alpha
+            ));
+        }
+        x = gap.0;
+    }
+    fs::write(dir.join("glide.txt"), rows).unwrap();
+}
+fn transition_samples(dir: &Path) {
+    let art = demo_art();
+    let mut sunset = art.clone();
+    for px in sunset.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[1] /= 2;
+    }
+    let mut rows = [false, true, false].map(|right| {
+        let mut s = Surface::new(328, 48, 1.);
+        let v = &mut s.app;
+        v.cfg.fixed_width = false;
+        v.cfg.show_cover = true;
+        v.cfg.position = if right { "right" } else { "left" }.into();
+        v.cfg.text_align = v.cfg.position.clone();
+        v.cover = Some(art.clone());
+        v.title = "晚风穿过长街".into();
+        v.artist = "北方".into();
+        v.set(TOP, NEXT, 0, vec![]);
+        s
+    });
+    rows[2].app.hover = true;
+    rows[2].app.button = Some(1);
+    let mut widths = vec![];
+    for n in 0..=65 {
+        let mut frame = vec![0; 352 * 192];
+        for (i, s) in rows.iter_mut().enumerate() {
+            let v = &mut s.app;
+            if n == 5 || n == 36 {
+                match i {
+                    0 => v.cover = Some(if n == 5 { sunset.clone() } else { art.clone() }),
+                    1 if n == 5 => v.set("海风", "在清晨相遇", 0, vec![]),
+                    1 => v.set(TOP, NEXT, 0, vec![]),
+                    _ => {}
+                }
+            }
+            v.paused = i != 1 && (5..36).contains(&n);
+            s.draw_at(n * 20);
+            let w = s.app.visible.round() as usize;
+            if i == 1 {
+                widths.push(w);
+            }
+            for (j, line) in s.pixels().chunks_exact(328).enumerate() {
+                let a = (12 + i * 60 + j) * 352 + 12 + if i == 1 { 328 - w } else { 0 };
+                frame[a..a + w].copy_from_slice(&line[..w]);
+            }
+            if n == 30 || n == 65 {
+                assert!(!s.app.animating());
+            }
+        }
+        save(dir, &format!("transitions-{n:02}.bgra"), &frame);
+    }
+    assert_eq!(widths[0], widths[14]);
+    assert!(widths[14..=23].windows(2).all(|w| w[0] > w[1]));
+    assert!(widths[36..=45].windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(widths[0], widths[45]);
+    // 连续切换、暂缺封面及禁用动画时，不应闪回更早的图片。
+    let s = &mut rows[0];
+    s.app.cover = Some(sunset);
+    s.draw_at(1400);
+    let mid = s.draw_at(1510)[20 * 328 + 20];
+    s.app.cover = None;
+    let next = s.draw_at(1520)[20 * 328 + 20];
+    for (a, b) in mid.to_le_bytes().into_iter().zip(next.to_le_bytes()) {
+        assert!(a.abs_diff(b) <= 2);
+    }
+    s.draw_at(1580);
+    s.app.cover = Some(art);
+    s.draw_at(1590);
+    assert!(s.app.animating());
+    s.app.reduce_motion = true;
+    s.draw_at(1600);
+    assert!(!s.app.animating());
+}
 // 用同一套 CPUI 绘制路径按固定时间采样，让切行、悬停、反向时的中间态可回归。
 pub fn motion(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
@@ -191,6 +317,8 @@ pub fn motion(dir: &Path) {
         let _ = fs::write(&file, e.to_string());
     }));
     button_samples(dir);
+    glide_samples(dir);
+    transition_samples(dir);
     for name in [
         "next",
         "translated",

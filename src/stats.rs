@@ -7,7 +7,8 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
-    time::Instant,
+    path::{Path, PathBuf},
+    time::{Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -16,6 +17,9 @@ use windows_sys::Win32::{
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Segment {
+    // 仅供统计窗口识别该行来自哪个月文件，不写入记录或备份。
+    #[serde(skip)]
+    pub(crate) file_id: usize,
     pub t: u64,
     pub o: i32,
     pub s: f64,
@@ -60,7 +64,18 @@ pub fn music_player(src: &str) -> Option<&'static str> {
         .iter()
         .find_map(|(k, name)| id.contains(k).then_some(*name))
 }
-pub fn song(src: &str, artist: &str, meta: &Segment) -> bool {
+// 启动器的内嵌网页也可能上报 Music，甚至把页面路径和参数放进标题。
+fn page_title(title: &str) -> bool {
+    let title = title.trim().to_ascii_lowercase();
+    let path = title.split(['#', '?']).next().unwrap_or_default();
+    title.starts_with("https://")
+        || title.starts_with("http://")
+        || title.starts_with("file://")
+        || path == "about:blank"
+        || path.ends_with(".html")
+        || path.ends_with(".htm")
+}
+pub fn song(src: &str, title: &str, artist: &str, meta: &Segment) -> bool {
     let spoken = |s: &str| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
@@ -75,7 +90,9 @@ pub fn song(src: &str, artist: &str, meta: &Segment) -> bool {
                 | "有声小说"
         )
     };
-    !spoken(&meta.ty)
+    !title.trim().is_empty()
+        && !page_title(title)
+        && !spoken(&meta.ty)
         && !meta.ge.iter().any(|g| spoken(g))
         && (!artist.trim().is_empty() || music_player(src).is_some())
 }
@@ -158,7 +175,7 @@ impl Recorder {
         let at = Instant::now();
         let dt = at.saturating_duration_since(self.last).as_secs_f64();
         self.last = at;
-        if !song(&key.0, &key.2, meta) || key.1.trim().is_empty() {
+        if !song(&key.0, &key.1, &key.2, meta) {
             self.finish("non_song");
             self.progress.remove(&key.0);
             return;
@@ -263,37 +280,74 @@ fn resume_ms(s: &Segment, key: &Key, age: u64, current: u64) -> Option<u64> {
         || s.ar != key.2
         || !(0.0..86400.).contains(&s.pe)
         || current.abs_diff(s.t.saturating_add(s.s.round() as u64)) > RESUME_MS / 1000 + 2
-        || !song(&s.src, &s.ar, s)
+        || !song(&s.src, &s.ti, &s.ar, s)
     {
         return None;
     }
     Some((s.pe * 1000.) as u64 + age)
 }
-pub fn read() -> Vec<Segment> {
-    read_from(&dir())
+// 窗口内保留一份排好序的记录。刷新时只解析改动过的文件，导入旧月份、
+// 截短和删除文件都按原文件整体替换，不依赖文件名和记录日期一致。
+#[derive(Default)]
+pub struct History {
+    files: BTreeMap<PathBuf, (u64, SystemTime, usize)>,
+    sequence: usize,
 }
-pub fn read_from(folder: &std::path::Path) -> Vec<Segment> {
-    let mut result = vec![];
-    for path in fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-    {
-        if path.extension().is_none_or(|s| s != "jsonl") {
-            continue;
-        }
-        if let Ok(file) = fs::File::open(path) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                if let Some(s) = crate::history::parse(&line)
-                    && song(&s.src, &s.ar, &s)
-                {
-                    result.push(s)
+impl History {
+    pub fn refresh(&mut self, folder: &Path, rows: &mut Vec<Segment>) -> usize {
+        let mut current = BTreeMap::new();
+        let mut new_rows = vec![];
+        let mut loaded = 0;
+        for path in crate::history::files(folder) {
+            let Some((len, modified)) = path
+                .metadata()
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            else {
+                continue;
+            };
+            if let Some(&stamp) = self.files.get(&path)
+                && (stamp.0, stamp.1) == (len, modified)
+            {
+                current.insert(path, stamp);
+                continue;
+            }
+            let before = new_rows.len();
+            self.sequence += 1;
+            let read = fs::File::open(&path).and_then(|file| {
+                for bytes in BufReader::new(file).split(b'\n') {
+                    if let Ok(line) = std::str::from_utf8(&bytes?)
+                        && let Some(mut s) = crate::history::parse(line)
+                        && song(&s.src, &s.ti, &s.ar, &s)
+                    {
+                        s.file_id = self.sequence;
+                        new_rows.push(s);
+                    }
+                }
+                Ok(())
+            });
+            if read.is_ok() {
+                current.insert(path, (len, modified, self.sequence));
+                loaded += 1;
+            } else {
+                new_rows.truncate(before);
+                if let Some(&stamp) = self.files.get(&path) {
+                    current.insert(path, stamp);
                 }
             }
         }
+        if self.files != current {
+            let keep = current
+                .values()
+                .map(|s| s.2)
+                .collect::<std::collections::BTreeSet<_>>();
+            rows.retain(|s| keep.contains(&s.file_id));
+            rows.extend(new_rows);
+            rows.sort_by_key(|s| s.t);
+            self.files = current;
+        }
+        loaded
     }
-    result
 }
 pub const PERIODS: [&str; 6] = ["今天", "近 7 天", "近 30 天", "本月", "全部", "今年"];
 pub const RANKS: [&str; 4] = [
@@ -343,14 +397,7 @@ pub struct Report {
     pub streak: u64,
     pub peak: String,
 }
-pub fn report(
-    data: &[Segment],
-    period: usize,
-    year: u16,
-    src: &str,
-    kind: usize,
-    by_count: bool,
-) -> Report {
+pub fn period_bounds(period: usize, year: u16) -> (u64, u64) {
     let end = today();
     let cur = date(end);
     let first = match period {
@@ -376,6 +423,17 @@ pub fn report(
     } else {
         end
     };
+    (first, last)
+}
+pub fn report(
+    data: &[Segment],
+    period: usize,
+    year: u16,
+    src: &str,
+    kind: usize,
+    by_count: bool,
+) -> Report {
+    let (first, last) = period_bounds(period, year);
     let mut rank = BTreeMap::<String, Rank>::new();
     let mut players = BTreeMap::<String, f64>::new();
     let mut previous = BTreeMap::<String, f64>::new();
@@ -457,7 +515,7 @@ pub fn report(
                 art: if kind == 1 || kind == 3 {
                     crate::art::key("", &name)
                 } else {
-                    crate::art::key(&s.ti, &s.ar)
+                    crate::art::track_key(&s.ti, &s.ar, crate::art::album(s))
                 },
                 name,
                 ..Default::default()
@@ -604,6 +662,7 @@ pub fn check() {
         assert_eq!(
             song(
                 src,
+                "歌曲",
                 ar,
                 &Segment {
                     ty: ty.into(),
@@ -623,7 +682,7 @@ pub fn check() {
     assert!(rec.active.is_none());
     meta.ty = "music".into();
     meta.ge.push("Podcast".into());
-    assert!(!song(&key.0, "作者", &meta));
+    assert!(!song(&key.0, &key.1, "作者", &meta));
     assert_eq!(
         [
             plays(29., 0),

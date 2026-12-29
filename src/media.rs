@@ -3,6 +3,8 @@ use crate::{
     art,
     config::Config,
     cover,
+    diagnostics::event,
+    lookup,
     lyrics::{self, Cache, Key},
     stats::{Recorder, Segment},
 };
@@ -18,6 +20,7 @@ use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     },
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
@@ -83,6 +86,15 @@ struct Sample {
     at: Instant,
 }
 impl Sample {
+    fn request(&self, serial: u64, cfg: &Config, force: bool) -> lookup::Request {
+        lookup::Request {
+            serial,
+            key: self.key.clone(),
+            config: cfg.clone(),
+            force,
+            album: art::album(&self.meta).map(str::to_owned),
+        }
+    }
     fn album<'a>(&'a self, cache: &'a Cache) -> &'a str {
         art::album(&self.meta)
             .or(cache.album.as_deref())
@@ -94,6 +106,23 @@ fn playing(s: &Session) -> bool {
         .and_then(|p| p.PlaybackStatus())
         .is_ok_and(|s| s == Status::Playing)
 }
+// 先看播放状态，再优先已知音乐播放器。同一优先级沿用系统顺序。
+// 读不到属性或遇到非歌曲时继续尝试，控制按钮只绑定最终入选的会话。
+fn select_session<T, P>(
+    mut candidates: Vec<(bool, String, T)>,
+    mut sample: impl FnMut(&T, String) -> windows::core::Result<(Sample, P)>,
+) -> Option<(Sample, T, P)> {
+    candidates.sort_by_key(|(active, id, _)| (!*active, crate::stats::music_player(id).is_none()));
+    for (_, id, session) in candidates {
+        let Ok((s, props)) = sample(&session, id) else {
+            continue;
+        };
+        if crate::stats::song(&s.key.0, &s.key.1, &s.key.2, &s.meta) {
+            return Some((s, session, props));
+        }
+    }
+    None
+}
 fn read(
     m: &Manager,
     cfg: &Config,
@@ -101,19 +130,29 @@ fn read(
     notified: bool,
 ) -> windows::core::Result<(Sample, Session)> {
     let list = m.GetSessions()?;
-    let all: Vec<_> = (0..list.Size()?)
+    let candidates = (0..list.Size()?)
         .filter_map(|i| list.GetAt(i).ok())
-        .filter(|s| {
-            s.SourceAppUserModelId()
-                .is_ok_and(|id| cfg.allows(&id.to_string()))
+        .filter_map(|s| {
+            let id = s.SourceAppUserModelId().ok()?.to_string();
+            cfg.allows(&id).then(|| (playing(&s), id, s))
         })
         .collect();
-    let s = all
-        .iter()
-        .find(|s| playing(s))
-        .or_else(|| all.first())
-        .cloned()
-        .ok_or_else(windows::core::Error::empty)?;
+    let (mut sample, s, p) =
+        select_session(candidates, read_sample).ok_or_else(windows::core::Error::empty)?;
+    if (cfg.show_cover || cfg.stats_enabled && cfg.stats_images)
+        && poll.due(&sample.key, sample.at, notified)
+    {
+        sample.cover = (|| -> windows::core::Result<Vec<u8>> {
+            use windows::core::Interface;
+            let stream = p.Thumbnail()?.OpenReadAsync()?.join()?;
+            art::decode(&stream.cast()?)
+        })()
+        .ok()
+        .filter(|p| p.len() == (art::SIZE * art::SIZE * 4) as usize);
+    }
+    Ok((sample, s))
+}
+fn read_sample(s: &Session, id: String) -> windows::core::Result<(Sample, Properties)> {
     let p = s.TryGetMediaPropertiesAsync()?.join()?;
     let t = s.GetTimelineProperties()?;
     let pos = t.Position()?.Duration.max(0) as u64 / 10000;
@@ -137,26 +176,7 @@ fn read(
     } else {
         None
     };
-    let key = (
-        s.SourceAppUserModelId()?.to_string(),
-        p.Title()?.to_string(),
-        p.Artist()?.to_string(),
-        end,
-    );
-    if key.1.trim().is_empty() {
-        // 媒体信息短暂为空时不覆盖上一次有效的播放进度。
-        return Err(windows::core::Error::empty());
-    }
-    let mut cover = None;
-    if (cfg.show_cover || cfg.stats_enabled && cfg.stats_images) && poll.due(&key, at, notified) {
-        cover = (|| -> windows::core::Result<Vec<u8>> {
-            use windows::core::Interface;
-            let stream = p.Thumbnail()?.OpenReadAsync()?.join()?;
-            art::decode(&stream.cast()?)
-        })()
-        .ok()
-        .filter(|p| p.len() == (art::SIZE * art::SIZE * 4) as usize);
-    }
+    let key = (id, p.Title()?.to_string(), p.Artist()?.to_string(), end);
     use windows::Media::MediaPlaybackType as Type;
     let ty = info
         .PlaybackType()
@@ -193,14 +213,14 @@ fn read(
     Ok((
         Sample {
             meta,
-            cover,
+            cover: None,
             key,
             position,
             playing: active,
             at,
             timeline: position.map(|_| (pos, updated)),
         },
-        s,
+        p,
     ))
 }
 
@@ -247,8 +267,10 @@ pub struct Listener {
     art_saved: bool,
     covers: cover::Display,
     serial: u64,
-    fetched: Receiver<(u64, Key, Cache, Option<Vec<u8>>)>,
-    requests: Sender<(u64, Key, Config, bool)>,
+    generation: lookup::Generation,
+    pictures: lookup::Pictures,
+    fetched: Receiver<lookup::ResultRow>,
+    requests: Sender<lookup::Request>,
     refresh: bool,
     pub controls: Sender<usize>,
     rx: Receiver<Option<Sample>>,
@@ -260,46 +282,9 @@ pub struct Listener {
 }
 impl Listener {
     pub fn new(cfg: Config, probe: bool, resume: Resume) -> Self {
-        let (requests, work) = mpsc::channel::<(u64, Key, Config, bool)>();
-        let (results, fetched) = mpsc::channel();
-        std::thread::spawn(move || {
-            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-                return;
-            }
-            while let Ok(mut request) = work.recv() {
-                for pending in work.try_iter() {
-                    request = pending
-                }
-                let (serial, key, c, force) = request;
-                let mut cache = lyrics::load(&key, &c);
-                if c.online
-                    && (force
-                        || cache.lines.is_empty()
-                        || crate::config::now().saturating_sub(cache.at) > 2592000)
-                    && let Some(data) = lyrics::fetch(&key, &c)
-                {
-                    lyrics::store(&key, &c, &data);
-                    cache = data;
-                }
-                let cover = if c.show_cover || c.stats_enabled && c.stats_images {
-                    art::read(&art::key(&key.1, &key.2))
-                        .filter(|p| art::usable(p))
-                        .or_else(|| {
-                            if c.online {
-                                cache.cover.as_deref().and_then(art::download)
-                            } else {
-                                None
-                            }
-                        })
-                } else {
-                    None
-                };
-                if results.send((serial, key, cache, cover)).is_err() {
-                    break;
-                }
-            }
-            unsafe { RoUninitialize() }
-        });
+        let generation = lookup::Generation::default();
+        let (requests, fetched) = lookup::start(&generation);
+        let pictures = lookup::Pictures::start(&generation);
         let options = cfg.clone();
         let (controls, cmd) = mpsc::channel();
         let wake = controls.clone();
@@ -345,12 +330,20 @@ impl Listener {
                     Ok(REFRESH) => pending.store(false, std::sync::atomic::Ordering::Relaxed),
                     Ok(i) => {
                         if let Some(s) = session {
-                            let _ = match i {
+                            event(match i {
+                                0 => "上一首",
+                                1 => "切换播放状态",
+                                _ => "下一首",
+                            });
+                            let result = match i {
                                 0 => s.TrySkipPreviousAsync(),
                                 1 => s.TryTogglePlayPauseAsync(),
                                 _ => s.TrySkipNextAsync(),
                             }
                             .and_then(|a| a.join());
+                            if !matches!(result, Ok(true)) {
+                                event("播放器未接受控制请求");
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -367,6 +360,8 @@ impl Listener {
             recorder: Recorder::new(cfg.stats_enabled && !probe),
             cfg,
             probe,
+            generation,
+            pictures,
             requests,
             fetched,
             art_saved: false,
@@ -394,6 +389,7 @@ impl Listener {
         }
         self.cfg.second_line = mode.to_owned();
         self.serial = self.serial.wrapping_add(1);
+        self.generation.set(self.serial);
         self.index = None;
         // 等待新副行期间沿用当前原文和逐字时间，旧请求不得覆盖新选择。
         for line in &mut self.cache.lines {
@@ -404,7 +400,7 @@ impl Listener {
         {
             let _ = self
                 .requests
-                .send((self.serial, sample.key.clone(), self.cfg.clone(), false));
+                .send(sample.request(self.serial, &self.cfg, false));
         }
     }
     pub fn offset(&self) -> Option<i32> {
@@ -447,6 +443,8 @@ impl Listener {
             self.polls += 1;
             let Some(mut next) = next else {
                 if let Some(old) = self.current.take() {
+                    self.generation.set(u64::MAX);
+                    event("媒体会话暂时不可用");
                     self.covers
                         .clear(&mut v.cover, &old.key, old.album(&self.cache));
                     self.cache = Cache::default();
@@ -487,12 +485,15 @@ impl Listener {
                 let (_, title, artist, _duration) = &next.key;
                 self.cache = Cache::default();
                 self.serial = self.serial.wrapping_add(1);
-                let _ = self.requests.send((
-                    self.serial,
-                    next.key.clone(),
-                    self.cfg.clone(),
-                    self.refresh,
-                ));
+                self.generation.set(self.serial);
+                event(if next.timeline.is_some() {
+                    "切换歌曲，使用播放器时间轴"
+                } else {
+                    "切换歌曲，使用本地计时"
+                });
+                let _ = self
+                    .requests
+                    .send(next.request(self.serial, &self.cfg, self.refresh));
                 self.refresh = false;
                 v.title = title.clone();
                 v.artist = artist.clone();
@@ -535,11 +536,16 @@ impl Listener {
             if !self.probe
                 && self.cfg.stats_enabled
                 && self.cfg.stats_images
-                && crate::stats::song(&next.key.0, &next.key.2, &next.meta)
                 && !next.key.1.trim().is_empty()
             {
                 let qualified = self.recorder.seconds() >= 8.;
-                self.covers.save(&v.cover, &next.key, next.at, qualified);
+                self.covers.save(
+                    &v.cover,
+                    &next.key,
+                    art::album(&next.meta),
+                    next.at,
+                    qualified,
+                );
                 if qualified && !self.art_saved && self.cfg.online {
                     self.art_saved = true;
                     let data = Cache {
@@ -561,9 +567,11 @@ impl Listener {
             return changed;
         };
         if self.refresh {
+            self.serial = self.serial.wrapping_add(1);
+            self.generation.set(self.serial);
             let _ = self
                 .requests
-                .send((self.serial, sample.key.clone(), self.cfg.clone(), true));
+                .send(sample.request(self.serial, &self.cfg, true));
             self.refresh = false
         }
         let ms = display_ms(
@@ -586,13 +594,33 @@ impl Listener {
             if self.cache.lines.first().is_none_or(|line| line.ms > ms) {
                 v.set(&sample.key.1, &sample.key.2, 0, vec![]);
             }
-            // 播放器和曲库都有专辑信息时，不能把同名歌的另一张专辑用作兜底。
-            if let Some(pic) = cover
-                && art::album(&sample.meta)
-                    .zip(self.cache.album.as_deref())
-                    .is_none_or(|(a, b)| lyrics::norm(a) == lyrics::norm(b))
-            {
+            if let Some(pic) = cover {
                 self.covers.accept(
+                    &mut v.cover,
+                    &sample.key,
+                    sample.album(&self.cache),
+                    pic,
+                    None,
+                );
+            }
+            if !album_matches(sample, &self.cache) {
+                event("专辑不符，跳过在线备用封面");
+                continue;
+            }
+            if v.cover.is_none()
+                && self.cfg.online
+                && (self.cfg.show_cover || self.cfg.stats_enabled && self.cfg.stats_images)
+                && let Some(url) = &self.cache.cover
+            {
+                let _ = self.pictures.requests.send((serial, url.clone()));
+            }
+        }
+        while let Ok((serial, url, pic)) = self.pictures.results.try_recv() {
+            if serial == self.serial
+                && self.cache.cover.as_ref() == Some(&url)
+                && album_matches(sample, &self.cache)
+            {
+                changed |= self.covers.accept(
                     &mut v.cover,
                     &sample.key,
                     sample.album(&self.cache),
@@ -658,6 +686,11 @@ impl Listener {
         changed
     }
 }
+fn album_matches(sample: &Sample, cache: &Cache) -> bool {
+    art::album(&sample.meta)
+        .zip(cache.album.as_deref())
+        .is_none_or(|(a, b)| lyrics::norm(a) == lyrics::norm(b))
+}
 // 原版 SmtcLatencyS。无时间轴时仅在暂停与恢复的边沿补偿，上报真实时间的播放器不叠加。
 fn local_base(base: u64, was: bool, now: bool) -> u64 {
     match (was, now) {
@@ -670,6 +703,7 @@ fn display_ms(ms: u64, global: i32, song: i32) -> u64 {
     ms.saturating_add_signed(global as i64 + song as i64)
 }
 pub fn check() {
+    check_sessions();
     check_covers();
     assert_eq!(local_base(10450, true, false), 10000);
     assert_eq!(local_base(10000, false, false), 10000);
@@ -681,6 +715,71 @@ pub fn check() {
     }
     assert_eq!(display_ms(25, -150, 0), 0);
 }
+fn check_sessions() {
+    // 启动器在播放，音乐暂停，或两者同时播放。来源和封面必须始终来自同一首歌。
+    let choose = |items: &[(bool, &str, &str, &str, &str)]| {
+        let all = items
+            .iter()
+            .enumerate()
+            .map(|(i, &(active, id, ..))| (active, id.to_owned(), i))
+            .collect();
+        select_session(all, |&i, id| {
+            let (playing, _, title, artist, ty) = items[i];
+            if ty == "error" {
+                return Err(windows::core::Error::empty());
+            }
+            Ok((
+                Sample {
+                    key: (id, title.into(), artist.into(), 0),
+                    playing,
+                    meta: Segment {
+                        ty: ty.into(),
+                        ..Default::default()
+                    },
+                    cover: None,
+                    position: None,
+                    timeline: None,
+                    at: Instant::now(),
+                },
+                i,
+            ))
+        })
+        .map(|(_, id, props)| {
+            assert_eq!(id, props);
+            id
+        })
+    };
+    let page = (
+        true,
+        "hypergryph.launcher",
+        "index.html#?lang=zh-cn&app_code=test",
+        "",
+        "music",
+    );
+    let paused = (false, "cloudmusic.exe", "夜空", "歌手", "music");
+    let track = (true, "QQMusic", "清晨", "", "music");
+    let web = (true, "web", "正常歌曲", "歌手", "music");
+    assert_eq!(choose(&[page]), None);
+    assert_eq!(choose(&[page, paused]), Some(1));
+    assert_eq!(choose(&[page, track]), Some(1));
+    assert_eq!(choose(&[web, track]), Some(1));
+    assert_eq!(choose(&[paused, web]), Some(1));
+    for bad in [
+        (true, "Spotify", "INDEX.HTML?launch=1", "作者", "music"),
+        (
+            true,
+            "Spotify",
+            "https://example.org/player",
+            "作者",
+            "music",
+        ),
+        (true, "Spotify", "短片", "作者", "video"),
+        (true, "Spotify", " ", "作者", "music"),
+        (true, "Spotify", "", "", "error"),
+    ] {
+        assert_eq!(choose(&[bad, paused]), Some(1));
+    }
+}
 fn position(s: &Sample, now: Instant) -> u64 {
     s.position.unwrap_or_default()
         + if s.playing {
@@ -689,7 +788,7 @@ fn position(s: &Sample, now: Instant) -> u64 {
             0
         }
 }
-// 本地诊断只记录匹配关系，不输出媒体元数据或图片。
+// 本地诊断只记录已知播放器名称和匹配关系，不输出歌名、来源 ID 或图片。
 pub fn audit(path: &std::path::Path) -> windows::core::Result<()> {
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED)?;
@@ -701,7 +800,7 @@ pub fn audit(path: &std::path::Path) -> windows::core::Result<()> {
         ..Config::load()
     };
     let (s, _) = read(&m, &cfg, &mut cover::Poll::default(), false)?;
-    let a = art::read(&art::key(&s.key.1, &s.key.2));
+    let a = art::read(&art::track_key(&s.key.1, &s.key.2, art::album(&s.meta)));
     let delta = a.as_ref().zip(s.cover.as_ref()).map(|(cache, pic)| {
         let rgb = cache
             .chunks_exact(4)
@@ -710,7 +809,13 @@ pub fn audit(path: &std::path::Path) -> windows::core::Result<()> {
             .sum::<usize>();
         rgb as f64 / (art::SIZE * art::SIZE * 3) as f64
     });
-    let status = serde_json::json!({"playing":s.playing,"player_image":s.cover.is_some(),"player_usable":s.cover.as_deref().is_some_and(art::usable),"cache":a.is_some(),"same":a.is_some() && a==s.cover,"mean_rgb_delta":delta,"timeline":s.timeline.is_some()});
+    let status = serde_json::json!({
+        "player":crate::stats::music_player(&s.key.0),
+        "playing":s.playing,"player_image":s.cover.is_some(),
+        "player_usable":s.cover.as_deref().is_some_and(art::usable),
+        "cache":a.is_some(),"same":a.is_some() && a==s.cover,
+        "mean_rgb_delta":delta,"timeline":s.timeline.is_some()
+    });
     std::fs::write(path, status.to_string()).unwrap();
     Ok(())
 }
@@ -735,12 +840,18 @@ fn check_covers() {
     let (tx, rx) = mpsc::channel();
     let (results, fetched) = mpsc::channel();
     let (requests, work) = mpsc::channel();
+    let (photos, images) = mpsc::channel();
     let mut listener = Listener {
         resume: Resume::default(),
         song_offset: 0,
         recorder: Recorder::new(false),
         cfg: Config::default(),
         probe: true,
+        generation: lookup::Generation::default(),
+        pictures: lookup::Pictures {
+            requests: mpsc::channel().0,
+            results: images,
+        },
         requests,
         fetched,
         art_saved: false,
@@ -786,12 +897,19 @@ fn check_covers() {
     listener.update(&mut v);
     play(&b, Some(img(1)));
     fetch(2, &b, 1);
+    photos.send((1, "older".into(), img(5))).unwrap();
     listener.update(&mut v);
     assert!(v.cover.is_none());
     play(&b, Some(vec![255; (art::SIZE * art::SIZE * 4) as usize]));
     listener.update(&mut v);
     assert!(v.cover.is_none());
-    fetch(2, &b, 2);
+    // 同 URL 旧代的下载、同代旧 URL 的下载都不能抢先覆盖新图。
+    listener.cache.cover = Some("new".into());
+    photos.send((1, "new".into(), img(4))).unwrap();
+    photos.send((2, "older".into(), img(5))).unwrap();
+    listener.update(&mut v);
+    assert!(v.cover.is_none());
+    photos.send((2, "new".into(), img(2))).unwrap();
     listener.update(&mut v);
     assert!(v.cover == Some(img(2)) && !listener.player_cover());
     play(&b, Some(img(3)));
@@ -843,7 +961,12 @@ fn check_covers() {
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "译文", 1350));
     listener.set_second_line("romaji");
-    let (id, _, cfg, force) = work.try_recv().unwrap();
+    let lookup::Request {
+        serial: id,
+        config: cfg,
+        force,
+        ..
+    } = work.try_recv().unwrap();
     assert!(cfg.second_line == "romaji" && !force);
     results.send((id, a.clone(), data("romaji"), None)).unwrap();
     results
@@ -858,7 +981,7 @@ fn check_covers() {
     listener.set_second_line("translation");
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "下一句", 1350));
-    let (id, _, _, _) = work.try_recv().unwrap();
+    let id = work.try_recv().unwrap().serial;
     results.send((id, a.clone(), data("译文"), None)).unwrap();
     listener.update(&mut v);
     assert_eq!((&*v.text, &*v.sub, v.elapsed), ("原文", "译文", 1350));

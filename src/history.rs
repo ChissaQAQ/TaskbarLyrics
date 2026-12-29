@@ -250,12 +250,29 @@ invalid
         &b.join("mixed.jsonl"),
         br#"{"t":1735812800,"ti":"Video","src":"app.minipane.desktop","ty":"music","s":600}
 {"t":1735812900,"ti":"MV","src":"cloudmusic.exe","ty":"video","ar":"A","s":300}
+{"t":1735812950,"ti":"index.html#?lang=zh-cn&app_test=1","src":"launcher","ty":"music","ar":"Publisher","s":100}
 {"t":1735813000,"ti":"Song","src":"cloudmusic.exe","s":200,"p":1}
 "#,
     )?;
-    let rows = stats::read_from(&b);
+    let mut index = stats::History::default();
+    let mut rows = vec![];
+    assert_eq!(index.refresh(&b, &mut rows), 2);
+    assert_eq!(index.refresh(&b, &mut rows), 0);
     assert_eq!(rows.len(), 1);
     assert_eq!(stats::report(&rows, 5, 2025, "", 0, true).secs, 200.);
-    assert_eq!(collect(&files(&b))?.len(), 4);
+    assert_eq!(collect(&files(&b))?.len(), 5);
+    assert!(serde_json::to_value(&rows[0])?.get("fileId").is_none());
+    let earlier = b.join("2025-01.jsonl");
+    let original = fs::read(&earlier)?;
+    let mut changed = original.clone();
+    changed.extend_from_slice(br#"{"t":1735812860,"ti":"Earlier","src":"cloudmusic.exe","s":18}"#);
+    config::write(&earlier, &changed)?;
+    assert_eq!(index.refresh(&b, &mut rows), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].ti, "Earlier");
+    config::write(&earlier, &original)?;
+    assert_eq!(index.refresh(&b, &mut rows), 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ti, "Song");
     Ok(())
 }

@@ -5,8 +5,10 @@ mod config;
 mod cover;
 mod dashboard;
 mod desktop;
+mod diagnostics;
 mod history;
 mod host;
+mod lookup;
 mod lyrics;
 mod media;
 mod menu;
@@ -92,6 +94,7 @@ fn main() {
     if let Some(dir) = args.get(2).filter(|_| args[1] == "--history-test") {
         history::check(std::path::Path::new(dir)).unwrap();
         art::check_track(std::path::Path::new(dir));
+        diagnostics::check(std::path::Path::new(dir)).unwrap();
         update::test(&std::path::Path::new(dir).join("relay")).unwrap();
         return;
     }
@@ -115,6 +118,8 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|s| s == "--test") {
+        config::check();
+        lookup::check();
         lyrics::check();
         stats::check();
         media::check();

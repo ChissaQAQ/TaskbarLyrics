@@ -107,7 +107,14 @@ impl Display {
     pub fn from_player(&self) -> bool {
         self.player_since.is_some()
     }
-    pub fn save(&mut self, shown: &Option<Vec<u8>>, key: &Key, at: Instant, qualified: bool) {
+    pub fn save(
+        &mut self,
+        shown: &Option<Vec<u8>>,
+        key: &Key,
+        album: Option<&str>,
+        at: Instant,
+        qualified: bool,
+    ) {
         let Some(pixels) = shown else { return };
         if self.saved {
             return;
@@ -115,7 +122,7 @@ impl Display {
         if !qualified && (!self.repeated || self.checked) {
             return;
         }
-        let id = art::key(&key.1, &key.2);
+        let id = art::track_key(&key.1, &key.2, album);
         if let Some(t) = self.player_since {
             if at.duration_since(t).as_millis() < 1400 {
                 return;

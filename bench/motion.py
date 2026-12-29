@@ -1,11 +1,66 @@
 """对 CPUI 离屏实际帧做像素回归，导出 GIF 和关键帧。"""
 from compare import rust,tmp
-from PIL import Image,ImageChops
+from PIL import Image,ImageChops,ImageDraw
 import subprocess, time, sys
+
+def glide(folder, output):
+    # 使用程序输出的原始图层、裁切区和透明度。任务栏占位图标仅用于示意。
+    pixels=Image.frombytes("RGBa",(328,48),(folder/"glide.bgra").read_bytes(),"raw","BGRa").convert("RGBA")
+    frames,delays=[],[]
+    for i,line in enumerate((folder/"glide.txt").read_text().splitlines()):
+        count,x,source,width,alpha=map(int,line.split())
+        assert 0<width<=328-source and source>=0
+        assert x+width<=350 or x>=362+40*count
+        frame=Image.new("RGB",(960,48),"#202329")
+        draw=ImageDraw.Draw(frame)
+        for j in range(count):
+            left=366+40*j
+            color=("#4189ed","#36a99e","#e19c43","#9a7bd6","#5477c8","#d37586")[j%6]
+            draw.rounded_rectangle((left,14,left+19,33),5,fill=color)
+            if j%3==0:
+                draw.ellipse((left+5,19,left+14,28),outline="white",width=2)
+            elif j%3==1:
+                draw.polygon([(left+7,19),(left+14,24),(left+7,29)],fill="white")
+            else:
+                draw.line([(left+5,22),(left+14,22)],fill="white",width=2)
+                draw.line([(left+5,26),(left+11,26)],fill="white",width=2)
+            draw.rounded_rectangle((left+6,41,left+13,43),1,fill="#92979c")
+        strip=pixels.crop((source,0,source+width,48))
+        frame.paste(strip,(x,0),strip.getchannel("A").point(lambda v:v*alpha//255))
+        frames.append(frame)
+        delays.append(850 if i%15==14 else 20)
+    assert len(frames)==75
+    for start in range(15,len(frames),15):
+        assert len({frame.tobytes() for frame in frames[start:start+15]})>=9
+    assert frames[0].tobytes()==frames[-1].tobytes()
+    frames[0].save(output/"glide.gif",save_all=True,append_images=frames[1:],duration=delays,loop=0,disposal=2)
+
+def transitions(folder, output):
+    frames=[]
+    for n in range(66):
+        raw=(folder/f"transitions-{n:02}.bgra").read_bytes()
+        src=Image.frombytes("RGBa",(352,192),raw,"raw","BGRa").convert("RGBA")
+        dst=Image.new("RGB",src.size,"#202329")
+        dst.paste(src,(0,0),src)
+        frames.append(dst)
+    # 分别验证换图、暂停亮度、右对齐切句和播放按钮，排除同帧其他变化的干扰。
+    for box,stop in [((18,18,54,54),16),((60,12,340,60),14),
+                     ((12,72,292,120),23),((88,144,110,168),14)]:
+        sample=[im.crop(box).tobytes() for im in frames]
+        assert len(set(sample[5:stop+1]))>=8,box
+        assert sample[4]==sample[5] and sample[35]==sample[36],box
+        assert sample[stop]==sample[35] and sample[0]==sample[-1],box
+    assert len({im.crop((298,78,334,114)).tobytes() for im in frames})==1
+    frames[0].save(output/"transitions.gif",save_all=True,append_images=frames[1:],
+                   duration=[500]+[20]*64+[500],loop=0,disposal=2)
+    for n in (0,11,31):
+        frames[n].save(folder/f"transitions-{n}.png")
 
 def render(exe, output):
     folder=tmp/f"motion-{time.time_ns()}"
     subprocess.run([exe,"--motion-test",folder],creationflags=subprocess.CREATE_NO_WINDOW,check=True,timeout=40)
+    glide(folder,output)
+    transitions(folder,output)
     for name in ("buttons.png", "buttons-100.png"):
         (output/name).write_bytes((folder/name).read_bytes())
     cases=("next","translated","hover","right","reverse","pause","dense","narrow","marquee","follow","timed","cover")

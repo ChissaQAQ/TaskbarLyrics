@@ -22,6 +22,7 @@ pub struct Lyrics {
     pub artist: String,
     pub hover: bool,
     pub paused: bool,
+    pub reduce_motion: bool,
     pub panel: bool,
     pub button: Option<usize>,
     pub elapsed: u64,
@@ -135,25 +136,13 @@ impl Lyrics {
             0x1a1a1a
         } else {
             0xffffff
-        })
-        .alpha(amount);
+        });
         // MDL2 的图标占一个方格，基线取整时保持上下对称。
         let size = (14.67 * f.scale() * 0.5).round() * 2. / f.scale();
         let font = Font::mono(size);
         let cy = r.h * 0.5;
         // 按三角形与竖线的笔画重心微调，暂停图标自身对称。
-        for (i, (glyph, optical)) in [
-            ("\u{e892}", -0.5),
-            if self.paused {
-                ("\u{e768}", 0.67)
-            } else {
-                ("\u{e769}", 0.)
-            },
-            ("\u{e893}", 0.5),
-        ]
-        .iter()
-        .enumerate()
-        {
+        for i in 0..3 {
             let cx = x + 26. * (i as f32 + 0.5);
             if self.button == Some(i) {
                 let side = (r.h - 8.).clamp(0., 24.);
@@ -163,28 +152,65 @@ impl Lyrics {
                     self.overlay(0x22, 0x18, amount),
                 )
             }
-            let gx = cx - f.measure(font, glyph) * 0.5 + optical;
-            f.text(font, (gx, cy + size * 0.5), glyph, color, r);
+            let mut icon = |glyph: &str, optical: f32, fade: f32| {
+                if fade > 0. {
+                    let gx = cx - f.measure(font, glyph) * 0.5 + optical;
+                    f.text(
+                        font,
+                        (gx, cy + size * 0.5),
+                        glyph,
+                        color.alpha(amount * fade),
+                        r,
+                    );
+                }
+            };
+            match i {
+                0 => icon("\u{e892}", -0.5, 1.),
+                1 => {
+                    let p = self.motion.pause.value;
+                    icon("\u{e769}", 0., 1. - p);
+                    icon("\u{e768}", 0.67, p);
+                }
+                _ => icon("\u{e893}", 0.5, 1.),
+            }
         }
     }
     fn cover_zone(&self, f: &mut Frame, mask: Rect) {
         let side = (mask.h - 12.).max(1.);
         let rect = Rect::new(mask.x + 6., 6., side, side);
-        if let Some(pixels) = &self.cover {
-            f.within_rounded(rect, 4., (0, 0), (0, 0, i32::MAX, i32::MAX), |f| {
-                f.pixels_scaled(rect, crate::art::SIZE, crate::art::SIZE, pixels, rect)
-            });
-        } else {
-            f.rounded(rect, 4., self.overlay(0x2e, 0x24, 1.));
+        let art = &self.motion.artwork;
+        let placeholder = 1. - art.opacity();
+        if placeholder > 0. {
+            f.rounded(rect, 4., self.overlay(0x2e, 0x24, placeholder));
             let font = Font::mono(13.);
             let x = rect.x + (side - f.measure(font, "\u{e189}")) * 0.5 + 1.;
             f.text(
                 font,
                 (x, mask.h * 0.5 + 7.),
                 "\u{e189}",
-                self.overlay(0x99, 0x99, 1.),
+                self.overlay(0x99, 0x99, placeholder),
                 rect,
             );
+        }
+        let mut paint = |pixels: &[u8], alpha: f32| {
+            f.with_opacity(alpha, |f| {
+                f.within_rounded(rect, 4., (0, 0), (0, 0, i32::MAX, i32::MAX), |f| {
+                    f.pixels_scaled(rect, crate::art::SIZE, crate::art::SIZE, pixels, rect)
+                });
+            });
+        };
+        if let Some(old) = &art.previous {
+            paint(
+                old,
+                if art.current.is_some() {
+                    art.previous_alpha
+                } else {
+                    art.opacity()
+                },
+            );
+        }
+        if let Some(pixels) = &art.current {
+            paint(pixels, art.progress);
         }
     }
     fn label(f: &mut Frame, font: Font, s: &str, clip: Rect, align: f32, y: f32, color: Color) {
@@ -378,7 +404,8 @@ impl App for Lyrics {
         } else {
             (cover + (((tw.max(sw) + margin) / 8.).ceil() * 8.).max(80.)).min(max_w)
         };
-        let info = self.hover || self.info_mode;
+        // 切歌时媒体会话可能暂时没有标题，悬停也应画出当前的等待提示。
+        let info = (self.hover || self.info_mode) && !self.title.is_empty();
         let label_w = f
             .measure(font, &self.title)
             .max(f.measure(Font::ui(small), &self.artist));
@@ -406,19 +433,60 @@ impl App for Lyrics {
             (label + cover + art_w).min(r.w)
         };
         let target = if info { info_w } else { line_w };
-        let layers =
-            self.motion
-                .display
-                .update(self.motion.now, self.hover, info, controls, target);
-        let hold = self.motion.old.as_ref().map_or(0., |v| v.pose.width);
-        let width = target
-            .max(self.motion.display.hold)
-            .max(if layers.lyrics > 0. { hold } else { 0. })
-            .max(if self.hover { line_w } else { 0. })
+        let now = self.motion.now;
+        let mut layers = self.motion.display.update(now, self.hover, info, controls);
+        let pause = self.motion.pause.update(
+            now,
+            self.paused as u8 as f32,
+            if self.reduce_motion { 0 } else { 180 },
+            0,
+        );
+        layers.lyrics *= 1. - 0.18 * pause;
+        self.motion.artwork.update(
+            now,
+            if cover > 0. {
+                self.cover.as_deref()
+            } else {
+                None
+            },
+            !self.reduce_motion && cover > 0.,
+        );
+        // 悬停时保留原有鼠标热区，背景独立伸缩。任务栏空档收窄必须立即裁切。
+        let extent = if self.hover {
+            target.max(line_w)
+        } else {
+            target
+        };
+        // 旧句上移后再收窄，避免提前截掉句首或句尾。新句较长时先展开。
+        let (duration, delay) = if self.reduce_motion {
+            (0, 0)
+        } else if self.motion.display.moving {
+            (240, 0)
+        } else if !info && self.motion.old.is_some() {
+            let half = LINE as u64 / 2;
+            (
+                half,
+                if extent < self.motion.width.value {
+                    half
+                } else {
+                    0
+                },
+            )
+        } else {
+            (260, 0)
+        };
+        let width = self
+            .motion
+            .width
+            .update(now, extent, duration, delay)
             .min(r.w);
         self.visible = width;
         let dock = self.dock();
-        let mask_w = layers.width.min(width);
+        let mask_w = self
+            .motion
+            .mask_width
+            .update(now, target, duration, delay)
+            .min(width);
         let mask = Rect::new((width - mask_w) * dock, 0., mask_w, r.h);
         // 原版透明任务栏只在悬停时着色。浮动窗底色是独立的一层。
         if self.panel {
@@ -559,7 +627,7 @@ impl App for Lyrics {
                     mask.x + reveal
                 }
             } else {
-                (width - pose.width) * dock
+                (width - pose.width) * align
             };
             pose.x += dx;
             pose.sx += dx;
@@ -597,7 +665,7 @@ impl App for Lyrics {
                 let shared_y = prev.sy;
                 prev.y -= pitch * q;
                 prev.secondary = 0.;
-                p.x = mix(prev.sx + (p.width - prev.width) * dock, p.x, q);
+                p.x = mix(prev.sx + (p.width - prev.width) * align, p.x, q);
                 p.y = mix(shared_y, p.y, q) + q * (1. - q) * 3.;
                 p.sy += pitch * (1. - q);
                 p.size = mix(small, size, q);

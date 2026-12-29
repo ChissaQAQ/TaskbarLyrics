@@ -139,16 +139,17 @@ pub fn store(k: &Key, c: &Config, d: &Cache) {
         }
     }
 }
+fn fold_width(c: char) -> char {
+    if ('！'..='～').contains(&c) {
+        char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+    } else {
+        c
+    }
+}
 pub fn norm(s: &str) -> String {
     let t: String = s
         .chars()
-        .map(|c| {
-            if ('！'..='～').contains(&c) {
-                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
+        .map(fold_width)
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect();
@@ -550,49 +551,106 @@ fn strval(v: &Value) -> String {
         .or_else(|| v.as_u64().map(|n| n.to_string()))
         .unwrap_or_default()
 }
+// 合作曲只要求有一位重合，但不把短歌手名当成另一个名字的子串。
+fn artists(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .replace(" feat.", "/")
+        .replace(" ft.", "/")
+        .split([
+            '、', '/', '／', '&', '＆', ',', '，', ';', '；', '(', ')', '（', '）',
+        ])
+        .map(norm)
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "" | "unknown" | "unknownartist" | "未知歌手" | "未知艺术家"
+            )
+        })
+        .collect()
+}
+
+// 仅允许括注、合作歌手等附加信息。直接匹配前缀会把“星光大道”当作“星光”。
+fn decorated(title: &str, base: &str) -> bool {
+    let lower: String = title
+        .chars()
+        .map(fold_width)
+        .flat_map(char::to_lowercase)
+        .collect();
+    let Some(i) = lower
+        .find(['(', '[', '【', '《', '「'])
+        .into_iter()
+        .chain(
+            [" - ", " feat.", " ft."]
+                .into_iter()
+                .filter_map(|sep| lower.find(sep)),
+        )
+        .min()
+    else {
+        return false;
+    };
+    if norm(&lower[..i]) != base {
+        return false;
+    }
+    // 只检查额外的版本说明，不能把 Alive、Discover 等标题本身当作版本标记。
+    let suffix = &lower[i..];
+    if suffix
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| {
+            matches!(
+                word,
+                "live" | "livever" | "remix" | "cover" | "acoustic" | "instrumental"
+            )
+        })
+    {
+        return false;
+    }
+    let extra = norm(suffix);
+    ![
+        "现场",
+        "伴奏",
+        "纯音乐",
+        "加速版",
+        "慢速版",
+        "翻唱",
+        "tvsize",
+        "shortver",
+        "livesession",
+        "liveversion",
+        "remix",
+    ]
+    .iter()
+    .any(|tag| extra.contains(tag))
+}
 fn score(k: &Key, name: &str, artist: &str, dur: u64) -> Option<i32> {
     let a = norm(&k.1);
     let b = norm(name);
     if a.is_empty() || b.is_empty() || k.3 > 0 && dur > 0 && k.3.abs_diff(dur) > 20 {
         return None;
     }
-    if [
-        "live",
-        "remix",
-        "伴奏",
-        "纯音乐",
-        "instrumental",
-        "加速版",
-        "翻唱",
-        "cover",
-    ]
-    .iter()
-    .any(|tag| a.contains(tag) != b.contains(tag))
-    {
+    let expected = artists(&k.2);
+    let actual = artists(artist);
+    let hit = expected.iter().any(|s| actual.contains(s))
+        || !expected.is_empty() && norm(&k.2) == norm(artist);
+    if !hit && !expected.is_empty() && !actual.is_empty() {
         return None;
     }
     let base = if a == b {
         150
-    } else if a.len() >= 4 && (b.starts_with(&a) || a.starts_with(&b)) {
+    } else if hit && (decorated(name, &a) || decorated(&k.1, &b)) {
         70
     } else {
         return None;
     };
-    let hit =
-        k.2.split(['、', '/', '&', ',', '，', ';'])
-            .map(norm)
-            .any(|s| !s.is_empty() && norm(artist).contains(&s));
-    Some(
-        base + if hit { 100 } else { 0 }
-            - if k.3 > 0 && dur > 0 {
-                k.3.abs_diff(dur) as i32
-            } else {
-                0
-            },
-    )
+    // 未知时长不能比误差一秒的可靠候选排序更靠前。
+    let timing = if k.3 > 0 && dur > 0 {
+        8 - k.3.abs_diff(dur) as i32
+    } else {
+        0
+    };
+    Some(base + if hit { 100 } else { 0 } + timing)
 }
 
-fn kugou(k: &Key) -> Option<Vec<Row>> {
+fn kugou(k: &Key, query: &impl Fn(&str) -> Option<Value>) -> Option<Vec<Row>> {
     let key = escape(&if k.2.is_empty() {
         k.1.clone()
     } else {
@@ -620,7 +678,7 @@ fn kugou(k: &Key) -> Option<Vec<Row>> {
     ))?;
     Some(parse_krc(&decode(data["content"].as_str()?)?))
 }
-fn songs(k: &Key, c: &Config, qq: bool) -> Option<Cache> {
+fn songs(k: &Key, c: &Config, qq: bool, query: &impl Fn(&str) -> Option<Value>) -> Option<Cache> {
     let key = escape(&format!("{} {}", k.1, k.2));
     let search = if qq {
         query(&format!(
@@ -737,11 +795,22 @@ fn songs(k: &Key, c: &Config, qq: bool) -> Option<Cache> {
     None
 }
 pub fn fetch(k: &Key, c: &Config) -> Option<Cache> {
-    if !c.online || k.1.trim().is_empty() {
+    fetch_while(k, c, || true)
+}
+pub fn fetch_while(k: &Key, c: &Config, current: impl Fn() -> bool) -> Option<Cache> {
+    if !c.online || k.1.trim().is_empty() || !current() {
         return None;
     }
-    let mut result = songs(k, c, false)
-        .or_else(|| songs(k, c, true))
+    // 切歌或切换第二行后，不再为过期请求查询下一个候选、备用曲库或逐字歌词。
+    let request = |url: &str| {
+        if !current() {
+            return None;
+        }
+        let data = query(url)?;
+        current().then_some(data)
+    };
+    let mut result = songs(k, c, false, &request)
+        .or_else(|| songs(k, c, true, &request))
         .or_else(|| {
             let mut url = format!(
                 "https://lrclib.net/api/get?track_name={}&artist_name={}",
@@ -751,7 +820,14 @@ pub fn fetch(k: &Key, c: &Config) -> Option<Cache> {
             if k.3 > 0 {
                 url.push_str(&format!("&duration={}", k.3))
             }
-            let d = query(&url)?;
+            let d = request(&url)?;
+            let duration = d["duration"].as_f64().unwrap_or_default().round() as u64;
+            score(
+                k,
+                d["trackName"].as_str().unwrap_or(&k.1),
+                d["artistName"].as_str().unwrap_or_default(),
+                duration,
+            )?;
             Some(Cache {
                 lines: lrc(d["syncedLyrics"].as_str()?),
                 id: Some(format!("lrc:{}", strval(&d["id"]))),
@@ -760,16 +836,16 @@ pub fn fetch(k: &Key, c: &Config) -> Option<Cache> {
                 ..Default::default()
             })
         })?;
-    if result.lines.is_empty() {
+    if result.lines.is_empty() || !current() {
         return None;
     }
     if c.karaoke
-        && let Some(rows) = kugou(k)
+        && let Some(rows) = kugou(k, &request)
     {
         result.rows = attach(&mut result.lines, rows);
     }
     result.at = now();
-    Some(result)
+    current().then_some(result)
 }
 pub fn online_check(path: &std::path::Path) {
     let c = Config {
@@ -844,14 +920,42 @@ pub fn check() {
     let rows = attach(&mut l, parse_krc("[2299,900]<0,200,0>星<200,700,0>光"));
     assert_eq!(rows[0].w[1].o, 200);
     let k = ("app".into(), "星光".into(), "甲".into(), 200);
-    assert!(score(&k, "星光 (Live)", "甲", 200).is_none());
-    assert!(score(&k, "星光", "甲", 201) > score(&k, "星光", "乙", 200));
+    for wrong in [
+        "星光大道",
+        "星光 (Live)",
+        "星光（ＬＩＶＥ）",
+        "星光（現場版）",
+        "星光 - Remix",
+        "星光 (伴奏)",
+    ] {
+        assert!(score(&k, wrong, "甲", 200).is_none());
+    }
+    assert!(score(&k, "星光", "乙", 200).is_none());
+    assert!(score(&k, "星光", "甲乙", 200).is_none());
+    assert!(score(&k, "星光", "乙 / 甲", 201).is_some());
+    assert!(score(&k, "星光 (feat. 乙)", "甲", 201).is_some());
+    assert!(score(&k, "星光", "甲", 221).is_none());
+    assert!(score(&k, "星光", "甲", 201) > score(&k, "星光", "甲", 0));
+    assert!(score(&k, "星光", "甲", 201) > score(&k, "星光", "甲", 215));
+    let alive = ("app".into(), "Alive".into(), "Cloud".into(), 200);
+    assert!(score(&alive, "Alive (Live)", "Cloud", 200).is_none());
+    assert!(score(&alive, "Alive (feat. Oliver)", "Cloud", 200).is_some());
+    assert!(score(&alive, "Alive", "", 200).is_some());
     assert!(decode("not-base64").is_none());
     crate::net::FIXTURES.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut cfg = Config {
         online: true,
         ..Default::default()
     };
+    let key = ("test".into(), "Netease".into(), "Cloud".into(), 200);
+    let checks = std::cell::Cell::new(0);
+    assert!(
+        fetch_while(&key, &cfg, || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 3
+        })
+        .is_none()
+    );
     for (song, src, sub) in [
         ("Netease", "ne", Some("蓝色")),
         ("QQTest", "qq", Some("雨")),

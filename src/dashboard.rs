@@ -245,6 +245,68 @@ impl Overview {
         out
     }
 }
+struct Recent {
+    index: usize,
+    seconds: f64,
+    track: Rank,
+}
+// 按本地开始时间倒序，合并连续收听时写出的五分钟切片。循环重播保留独立记录。
+fn recent_plays(rows: &[Segment], source: &str, period: usize) -> Vec<Recent> {
+    let (first, last) = period_bounds(period, date(today()).wYear);
+    let mut recent: Vec<Recent> = Vec::with_capacity(6);
+    for (index, s) in rows.iter().enumerate().rev() {
+        if (!source.is_empty() && s.src != source) || !(first..=last).contains(&day(s.t, s.o)) {
+            continue;
+        }
+        if let Some(next) = recent.last_mut() {
+            let other = &rows[next.index];
+            if s.src == other.src
+                && s.ti == other.ti
+                && s.ar == other.ar
+                && matches!(s.e.as_str(), "cap" | "day")
+                && (s.t + s.s.round() as u64).abs_diff(other.t) <= 3
+            {
+                next.index = index;
+                next.seconds += s.s;
+                continue;
+            }
+        }
+        if recent.len() == 6 {
+            break;
+        }
+        recent.push(Recent {
+            index,
+            seconds: s.s,
+            track: Rank {
+                legacy: art::legacy_keys(s, 0, &s.ti),
+                art: art::track_key(&s.ti, &s.ar, art::album(s)),
+                ..Default::default()
+            },
+        });
+    }
+    recent
+}
+fn stamp(t: u64, o: i32) -> String {
+    let d = day(t, o);
+    let local = t.saturating_add_signed(o as i64 * 60) % 86400;
+    let today = today();
+    let dt = date(d);
+    let label = match today.checked_sub(d) {
+        Some(0) => "今天".into(),
+        Some(1) => "昨天".into(),
+        _ if dt.wYear == date(today).wYear => format!("{:02}/{:02}", dt.wMonth, dt.wDay),
+        _ => format!("{}/{:02}/{:02}", dt.wYear, dt.wMonth, dt.wDay),
+    };
+    format!("{label}  {:02}:{:02}", local / 3600, local / 60 % 60)
+}
+fn elapsed(seconds: f64) -> String {
+    let n = (seconds.round() as u64).max(1);
+    if n >= 3600 {
+        format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+    } else {
+        format!("{}:{:02}", n / 60, n % 60)
+    }
+}
 pub struct Board {
     pub annual: bool,
     pub year: u16,
@@ -255,6 +317,8 @@ pub struct Board {
     pub period: usize,
     pub trend: usize,
     rows: Vec<Segment>,
+    history: History,
+    recent: Vec<Recent>,
     rank: Vec<Report>,
     summary: Overview,
     sort: usize,
@@ -277,6 +341,8 @@ impl Board {
             period: if annual { 5 } else { 2 },
             trend: 0,
             rows: vec![],
+            history: History::default(),
+            recent: vec![],
             rank: vec![],
             summary: Overview::default(),
             sort: 0,
@@ -291,8 +357,12 @@ impl Board {
         b
     }
     pub fn refresh(&mut self) {
-        self.rows = if self.fixture { fixture_rows() } else { read() };
-        self.rows.sort_by_key(|r| r.t);
+        if self.fixture {
+            self.rows = fixture_rows();
+            self.rows.sort_by_key(|r| r.t);
+        } else {
+            self.history.refresh(&dir(), &mut self.rows);
+        }
         self.years = self
             .rows
             .iter()
@@ -352,6 +422,11 @@ impl Board {
             })
             .unwrap_or_else(|| "还没有听歌记录".into());
         self.summary = Overview::build(&self.rows, &self.source, self.year, self.annual);
+        self.recent = if self.annual {
+            vec![]
+        } else {
+            recent_plays(&self.rows, &self.source, self.period)
+        };
         self.rank = (0..4)
             .map(|kind| {
                 report(
@@ -410,7 +485,15 @@ impl Board {
                 .first()
                 .filter(|_| self.annual)
                 .map(|r| r.legacy.clone());
-            for row in self.rank.iter().flat_map(|r| r.top.iter().take(10)) {
+            for row in self
+                .rank
+                .iter()
+                .flat_map(|r| r.top.iter().take(10))
+                .chain(self.recent.iter().map(|r| &r.track))
+            {
+                if self.photos.contains_key(&row.legacy) {
+                    continue;
+                }
                 if let Some(rgba) = art::read(&row.art) {
                     self.photos.insert(row.legacy.clone(), rgba);
                     if sleeve.as_ref() != Some(&row.legacy) {
@@ -474,10 +557,25 @@ impl Board {
     fn player_height(&self) -> i32 {
         48 + self.rank[0].players.len() as i32 * 26
     }
+    fn recent_height(&self) -> i32 {
+        if self.recent.is_empty() {
+            0
+        } else {
+            52 + self.recent.len() as i32 * 50
+        }
+    }
     fn year_notes_height(&self) -> i32 {
         64 + self.summary.facts.len().min(6) as i32 * 68
     }
     pub fn height(&self) -> i32 {
+        self.shared_height()
+            + if self.recent.is_empty() {
+                0
+            } else {
+                self.recent_height() + 14
+            }
+    }
+    fn shared_height(&self) -> i32 {
         if self.annual {
             if self.rank[0].songs == 0 {
                 230
@@ -495,7 +593,8 @@ impl Board {
     }
     pub fn image(&mut self) -> Option<Vec<u8>> {
         let dark = self.dark;
-        let h = self.height() as u32 + if self.annual { 48 } else { 474 };
+        // 分享图只包含汇总，避免泄露个人收听时间线。
+        let h = self.shared_height() as u32 + if self.annual { 48 } else { 474 };
         let w = 920;
         panel::render(self, w, h, 1.5, dark)
     }
@@ -962,7 +1061,64 @@ impl Board {
             },
         );
     }
-    fn details(&self, p: &mut Paint, y: f32) {
+    fn recent_list(&self, p: &mut Paint, y: f32) {
+        let w = p.r.w;
+        p.tile(0., y, w, self.recent_height() as f32);
+        p.label(17., y + 28., w - 220., 15., "最近播放", p.ink, true);
+        p.label(w - 184., y + 27., 110., 12., "播放器", p.dim, false);
+        p.center(w - 81., y + 27., 70., 12., "收听时长", p.dim, false);
+        let with_year = self.recent.iter().any(|row| {
+            let s = &self.rows[row.index];
+            date(day(s.t, s.o)).wYear != date(today()).wYear
+        });
+        let x = if with_year { 155. } else { 113. };
+        let name_width = w - x - 250.;
+        for (i, row) in self.recent.iter().enumerate() {
+            let s = &self.rows[row.index];
+            let cy = y + 65. + 50. * i as f32;
+            let hot = p.contains_pointer(8., cy - 24., w - 16., 48.);
+            if hot {
+                p.box_at(8., cy - 24., w - 16., 48., 7., p.accent.alpha(0.08));
+            }
+            if i + 1 < self.recent.len() {
+                p.box_at(x - 0.5, cy + 5., 1., 40., 0., p.edge);
+            }
+            let selected = hot || i == 0;
+            let tint = if selected { p.accent } else { p.pale };
+            if selected {
+                p.box_at(x - 7., cy - 7., 14., 14., 7., tint.alpha(0.14));
+            }
+            p.box_at(x - 3.5, cy - 3.5, 7., 7., 3.5, tint);
+            p.label(
+                18.,
+                cy + 5.,
+                x - 29.,
+                12.,
+                &stamp(s.t, s.o),
+                if selected { p.accent } else { p.dim },
+                false,
+            );
+            self.art(p, &row.track, x + 18., cy - 18., 36., false);
+            let artist = if s.ar.trim().is_empty() {
+                "未知歌手"
+            } else {
+                s.ar.as_str()
+            };
+            p.label(x + 64., cy - 2., name_width, 14., &s.ti, p.ink, true);
+            p.label(x + 64., cy + 15., name_width, 12., artist, p.dim, false);
+            p.label(w - 184., cy + 5., 96., 12., &player(&s.src), p.dim, false);
+            p.center(
+                w - 81.,
+                cy + 5.,
+                70.,
+                13.,
+                &elapsed(row.seconds),
+                p.ink,
+                false,
+            );
+        }
+    }
+    fn details(&self, p: &mut Paint, y: f32, local: bool) {
         let a = &self.rank[0];
         let w = p.r.w;
 
@@ -1054,7 +1210,12 @@ impl Board {
                 false,
             );
         }
-        let yy = yy + self.player_height() as f32 + 38.;
+        let mut yy = yy + self.player_height() as f32;
+        if local && !self.recent.is_empty() {
+            self.recent_list(p, yy + 14.);
+            yy += self.recent_height() as f32 + 14.;
+        }
+        let yy = yy + 38.;
         p.label(0., yy, w, 17., "趣味发现 · 全部记录", p.ink, true);
         let tw = (w - 24.) / 3.;
         for (i, (label, value, sub)) in self.summary.facts.iter().enumerate() {
@@ -1295,18 +1456,81 @@ impl Board {
         match id {
             1 => self.top(&mut p, 0.),
             2 => self.trend_chart(&mut p, 0.),
-            3 => self.details(&mut p, 0.),
+            3 => self.details(&mut p, 0., true),
+            11 => self.recent_list(&mut p, 0.),
             _ => {
                 p.label(0., 26., r.w, 23., "听歌统计", p.ink, true);
                 p.label(0., 50., r.w, 13., &self.since, p.dim, false);
                 self.top(&mut p, 74.);
                 p.label(0., 222., r.w, 17., "听歌趋势", p.ink, true);
                 self.trend_chart(&mut p, 235.);
-                self.details(&mut p, 426.)
+                self.details(&mut p, 426., false)
             }
         }
         p.finish(None);
     }
+}
+pub fn recent_shots(dir: &std::path::Path) {
+    struct Preview(Board);
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui) {
+            ui.custom_area(11, Sizing::FILL, Sizing::FILL);
+        }
+        fn paint(&mut self, id: u32, f: &mut Frame, r: Rect) {
+            self.0.draw(id, f, r, Some((r.x + 20., r.y + 115.)));
+        }
+    }
+    let mut view = Preview(Board::new(false, true, true));
+    for (dark, width, scale, name) in [(false, 872, 1., "recent"), (true, 712, 1.25, "recent-dark")]
+    {
+        view.0.update(dark);
+        assert_eq!(view.0.recent.len(), 6);
+        let height = view.0.recent_height() as u32;
+        assert_eq!(view.0.height() - view.0.shared_height(), height as i32 + 14);
+        let png = panel::render(&mut view, width, height, scale, dark).unwrap();
+        crate::config::write(&dir.join(format!("{name}.png")), &png).unwrap();
+    }
+    let b = &mut view.0;
+    b.source = "spotify".into();
+    b.period = 1;
+    b.update(false);
+    assert!(b.recent.iter().all(|entry| {
+        let s = &b.rows[entry.index];
+        s.src == "spotify" && day(s.t, s.o) >= today() - 6
+    }));
+    b.annual = true;
+    b.update(false);
+    assert!(b.recent.is_empty() && b.height() == b.shared_height());
+    let s = Segment {
+        t: today() * 86400 + 60,
+        s: 300.,
+        e: "cap".into(),
+        ti: "示例".into(),
+        src: "cloudmusic".into(),
+        ..Default::default()
+    };
+    let rows = [
+        s.clone(),
+        Segment {
+            t: s.t + 300,
+            s: 9.,
+            e: "repeat".into(),
+            ..s.clone()
+        },
+        Segment {
+            t: s.t + 309,
+            s: 36.,
+            e: "pause".into(),
+            ..s
+        },
+    ];
+    let plays = recent_plays(&rows, "", 1);
+    assert_eq!(plays.len(), 2);
+    assert_eq!(
+        (plays[1].index, elapsed(plays[1].seconds)),
+        (0, "5:09".into())
+    );
+    assert_eq!(stamp(today() * 86400 - 60, 480), "今天  07:59");
 }
 // 只输出各榜单命中计数，避免在诊断文件中写入听歌记录。
 pub fn photo_counts(path: &std::path::Path) {
@@ -1342,7 +1566,7 @@ pub fn photo_counts(path: &std::path::Path) {
             b.update(true);
             assert_eq!(b.rank[0].secs, secs);
             assert!((b.summary.annual.iter().sum::<f64>() - secs).abs() < 0.01);
-            assert!(b.rows.iter().all(|s| song(&s.src, &s.ar, s)));
+            assert!(b.rows.iter().all(|s| song(&s.src, &s.ti, &s.ar, s)));
             assert!(b.image().is_some());
             b.annual = false;
         }

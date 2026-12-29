@@ -116,6 +116,56 @@ fn link(url: &str) {
     }
 }
 const TABS: [&str; 4] = ["通用", "歌词", "外观", "关于"];
+const PREVIEW: u32 = 20;
+// 独立的示例只走歌词绘制，不连接媒体会话，也不写听歌记录。
+struct Preview {
+    cfg: Config,
+    light: bool,
+    hover: bool,
+    size: (u32, u32),
+    visible: u32,
+    pixels: Vec<u8>,
+}
+impl Preview {
+    fn new(cfg: &Config, light: bool, hover: bool, size: (u32, u32), scale: f32) -> Self {
+        use crate::view::{LINE_MS, NEXT, Surface, TOP};
+        let (w, h) = size;
+        let mut s = Surface::configured(w, h, scale, cfg.clone());
+        let v = &mut s.app;
+        v.panel = cfg.mode == "floating";
+        v.fill = !v.panel && cfg.auto_position;
+        v.light = light;
+        v.hover = hover;
+        v.title = "沿着星光".into();
+        v.artist = "示例歌手".into();
+        v.set(
+            TOP,
+            if cfg.second_line == "off" { "" } else { NEXT },
+            if cfg.karaoke { LINE_MS } else { 0 },
+            vec![],
+        );
+        v.elapsed = LINE_MS / 2;
+        s.draw_at(0);
+        let visible = ((s.app.visible * scale).round() as u32).clamp(1, w);
+        let mut pixels = Vec::with_capacity((visible * h * 4) as usize);
+        for row in s.pixels().chunks_exact(w as usize) {
+            for pixel in &row[..visible as usize] {
+                let [b, g, r, a] = pixel.to_le_bytes();
+                // 分层窗口是预乘 BGRA，CPUI 的图片接口接收非预乘 RGBA。
+                let channel = |v: u8| ((v as u32 * 255 / a.max(1) as u32).min(255)) as u8;
+                pixels.extend_from_slice(&[channel(r), channel(g), channel(b), a]);
+            }
+        }
+        Self {
+            cfg: cfg.clone(),
+            light,
+            hover,
+            size,
+            visible,
+            pixels,
+        }
+    }
+}
 struct Panel {
     cfg: Config,
     checking: Option<std::thread::JoinHandle<String>>,
@@ -127,7 +177,10 @@ struct Panel {
     fixture: bool,
     auto: bool,
     auto_before: bool,
-    previous_line: Option<String>,
+    baseline: Option<Config>,
+    preview: Option<Preview>,
+    preview_hover: bool,
+    preview_light: bool,
     board: Option<Board>,
     status: String,
     logo: cpui::Bitmap,
@@ -150,7 +203,10 @@ impl Panel {
         Self {
             checking: None,
             download: None,
-            previous_line: Some(cfg.second_line.clone()),
+            baseline: Some(cfg.clone()),
+            preview: None,
+            preview_hover: false,
+            preview_light: false,
             blocked: cfg.player_blocklist.join(", "),
             cfg,
             tab,
@@ -192,15 +248,12 @@ impl Panel {
         if self.fixture {
             return true;
         }
-        // 设置窗口打开期间，右键菜单也可能更新第二行。保留未在窗口内修改的选项。
-        if self.previous_line.as_deref() == Some(c.second_line.as_str()) {
-            c.second_line = Config::load().second_line;
-        }
-        if c.save().is_err() {
-            self.notice = "保存失败，请检查目录权限".into();
+        if c.apply(self.baseline.as_ref()).is_err() {
+            self.notice = "保存失败，请检查配置文件和目录权限".into();
             return false;
         }
-        self.previous_line = Some(c.second_line.clone());
+        self.baseline = Some(c.clone());
+        self.blocked = c.player_blocklist.join(", ");
         if self.auto != self.auto_before {
             if desktop::set_autostart(self.auto).is_err() {
                 self.notice = "设置已保存，但开机自启未更改".into();
@@ -213,7 +266,9 @@ impl Panel {
     }
     fn settings(&mut self, ui: &mut Ui) {
         let c = &mut self.cfg;
-        ui.text(TABS[self.tab]).font_semibold().text_size(25);
+        if self.tab != 2 {
+            ui.text(TABS[self.tab]).font_semibold().text_size(25);
+        }
         match self.tab {
             0 => {
                 group(ui, "显示", |ui| {
@@ -570,10 +625,24 @@ impl Panel {
                     row(
                         ui,
                         "数据文件夹",
-                        "设置、听歌记录和日志保存在本机",
+                        "设置、听歌记录和缓存保存在本机",
                         |ui| {
                             if ui.button("打开").icon(Icon::Folder).clicked() {
                                 open_home()
+                            }
+                        },
+                    );
+                    ui.separator();
+                    row(
+                        ui,
+                        "诊断日志",
+                        "只在本机保留最近事件，不记录歌名",
+                        |ui| {
+                            if ui.button("打开诊断日志").icon(Icon::Folder).clicked()
+                                && !self.fixture
+                                && crate::diagnostics::open().is_err()
+                            {
+                                self.notice = "无法打开日志目录".into();
                             }
                         },
                     );
@@ -863,13 +932,31 @@ impl App for Panel {
             ui.row().gap(0).w_fill().h_fill().children(|ui| {
                 self.nav(ui);
                 ui.column().w(1).h_fill().bg(t.border).children(|_| {});
-                ui.scroll().w_fill().h_fill().children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .px(26)
-                        .py(18)
-                        .gap(20)
-                        .children(|ui| self.settings(ui));
+                ui.column().w_fill().h_fill().gap(0).children(|ui| {
+                    if self.tab == 2 {
+                        self.preview_light = if self.fixture {
+                            !t.is_dark()
+                        } else {
+                            desktop::light()
+                        };
+                        ui.column().w_fill().px(26).pt(18).gap(12).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text(TABS[2]).font_semibold().text_size(25);
+                                ui.spacer();
+                                ui.text("实时预览 · 悬停查看播放信息").muted().text_size(13);
+                            });
+                            self.preview_hover =
+                                ui.custom_area(PREVIEW, Sizing::FILL, 66).hovered();
+                        });
+                    }
+                    ui.scroll().w_fill().h_fill().children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .px(26)
+                            .py(18)
+                            .gap(20)
+                            .children(|ui| self.settings(ui));
+                    });
                 });
             });
             ui.separator();
@@ -888,7 +975,7 @@ impl App for Panel {
                         ui.spacer();
                         if ui.button("确认").clicked() {
                             if self.confirm == 3 {
-                                self.previous_line = None;
+                                self.baseline = None;
                                 self.cfg = Config::default();
                                 self.blocked = self.cfg.player_blocklist.join(", ")
                             } else if !self.fixture {
@@ -951,6 +1038,32 @@ impl App for Panel {
         });
     }
     fn paint(&mut self, id: u32, f: &mut Frame, r: Rect) {
+        if id == PREVIEW && self.tab == 2 {
+            let light = self.preview_light;
+            let hover = self.preview_hover;
+            let scale = f.scale();
+            let w = ((r.w - 20.) * scale).round().max(1.) as u32;
+            let h = (48. * scale).round() as u32;
+            let size = (w, h);
+            if self.preview.as_ref().is_none_or(|p| {
+                p.cfg != self.cfg || p.size != size || p.light != light || p.hover != hover
+            }) {
+                self.preview = Some(Preview::new(&self.cfg, light, hover, size, scale));
+            }
+            let p = self.preview.as_ref().unwrap();
+            f.rounded(r, 8., Color::hex(if light { 0xe3eaf4 } else { 0x202838 }));
+            let width = p.visible as f32 / scale;
+            let x = ((r.x + (r.w - width) / 2.) * scale).round() / scale;
+            let y = ((r.y + (r.h - h as f32 / scale) / 2.) * scale).round() / scale;
+            f.pixels_scaled(
+                Rect::new(x, y, width, h as f32 / scale),
+                p.visible,
+                h,
+                &p.pixels,
+                r,
+            );
+            return;
+        }
         if let Some(b) = &self.board {
             let pointer = self
                 .chart_hover
@@ -1001,7 +1114,31 @@ pub fn shots(dir: &Path) {
             write(&dir.join(format!("share{tab}.png")), &b.image().unwrap()).unwrap();
         }
     }
+    preview_shots(dir);
     chart_shots(dir);
+    crate::dashboard::recent_shots(dir);
+}
+fn preview_shots(dir: &Path) {
+    let mut panel = Panel::new(2, true);
+    let mut fonts = cpui::FontSet::default();
+    fonts.ui = vec![FontSpec::Name("Microsoft YaHei UI".into())];
+    let mut target = Offscreen::with_fonts(820., 660., 1., &fonts).unwrap();
+    let mut ctx = Context::new(theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut panel);
+    }
+    let initial = panel.preview.as_ref().unwrap().pixels.clone();
+    panel.cfg.text_align = "right".into();
+    panel.cfg.font_bold = true;
+    ctx.frame(&mut target, &mut panel);
+    let right = panel.preview.as_ref().unwrap().pixels.clone();
+    assert!(initial != right);
+    ctx.input.pointer = Some((490., 91.));
+    ctx.frame(&mut target, &mut panel);
+    ctx.frame(&mut target, &mut panel);
+    let preview = panel.preview.as_ref().unwrap();
+    assert!(preview.hover && preview.pixels != right);
+    write(&dir.join("appearance-hover.png"), &capture(&target)).unwrap();
 }
 fn chart_shots(dir: &Path) {
     let mut fonts = cpui::FontSet::default();

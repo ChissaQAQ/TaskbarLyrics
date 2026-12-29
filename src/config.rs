@@ -141,19 +141,50 @@ impl Default for Config {
 }
 impl Config {
     pub fn load() -> Self {
-        let mut cfg: Self = fs::read(home().join("config.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| Self {
-                mode: "taskbar".into(),
-                show_guide: true,
-                ..Self::default()
-            });
+        Self::read().unwrap_or_else(|_| Self::initial())
+    }
+    fn initial() -> Self {
+        Self {
+            mode: "taskbar".into(),
+            show_guide: true,
+            ..Self::default()
+        }
+    }
+    fn read() -> io::Result<Self> {
+        let mut cfg: Self = match fs::read(home().join("config.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::initial(),
+            Err(e) => return Err(e),
+        };
         cfg.width = cfg.width.clamp(100, 2000);
         cfg.font_size = cfg.font_size.clamp(8, 24);
         cfg.monitor = cfg.monitor.clamp(0, 15);
         cfg.offset_ms = cfg.offset_ms.clamp(-15000, 15000);
-        cfg
+        Ok(cfg)
+    }
+    // 设置窗口和歌词条分属不同进程。只用窗口内改过的字段覆盖最新配置，
+    // 包括显式改成 None 的坐标；同一字段两边都改过时，以本次应用为准。
+    fn merged(&self, baseline: &Self, latest: &Self) -> io::Result<Self> {
+        let before = serde_json::to_value(baseline)?;
+        let mut result = serde_json::to_value(latest)?;
+        let edits = serde_json::to_value(self)?;
+        for (key, value) in edits.as_object().expect("Config object") {
+            if before[key] != *value {
+                result[key] = value.clone();
+            }
+        }
+        Ok(serde_json::from_value(result)?)
+    }
+    pub fn apply(&mut self, baseline: Option<&Self>) -> io::Result<()> {
+        // 仅用户明确恢复默认时整份替换。读取失败不能用默认值覆盖磁盘文件。
+        if let Some(before) = baseline {
+            let next = self.merged(before, &Self::read()?)?;
+            next.save()?;
+            *self = next;
+            Ok(())
+        } else {
+            self.save()
+        }
     }
     pub fn save(&self) -> io::Result<()> {
         write(
@@ -174,6 +205,40 @@ impl Config {
                 _ => true,
             }
     }
+}
+pub fn check() {
+    let before = Config {
+        float_x: Some(10),
+        ..Config::default()
+    };
+    let latest = Config {
+        offset_ms: -500,
+        locked: true,
+        auto_position: false,
+        x_offset: Some(720),
+        second_line: "romaji".into(),
+        float_x: Some(100),
+        ..before.clone()
+    };
+    let edited = Config {
+        font_size: 18,
+        float_x: None,
+        ..before.clone()
+    };
+    let saved = edited.merged(&before, &latest).unwrap();
+    assert_eq!(
+        saved,
+        Config {
+            font_size: 18,
+            float_x: None,
+            ..latest
+        }
+    );
+    let changed_again = Config {
+        offset_ms: 250,
+        ..saved.clone()
+    };
+    assert_eq!(saved.merged(&saved, &changed_again).unwrap(), changed_again);
 }
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()

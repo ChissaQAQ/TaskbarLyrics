@@ -1,6 +1,9 @@
 use crate::{
     config::{Config, home},
-    desktop, menu,
+    desktop,
+    diagnostics::event,
+    menu,
+    motion::{Glide, Placement},
 };
 use crate::{
     media::Listener,
@@ -160,11 +163,15 @@ impl Layer {
             Ok(layer)
         }
     }
-    fn present(&self, pixels: &[u32], width: i32) -> Result<()> {
-        self.present_alpha(pixels, width, 255)
-    }
     pub(crate) fn present_alpha(&self, pixels: &[u32], width: i32, alpha: u8) -> Result<()> {
-        if pixels.len() != (self.size.cx * self.size.cy) as usize {
+        self.present_slice(pixels, 0, width, alpha)
+    }
+    fn present_slice(&self, pixels: &[u32], source: i32, width: i32, alpha: u8) -> Result<()> {
+        if source < 0
+            || width <= 0
+            || source + width > self.size.cx
+            || pixels.len() != (self.size.cx * self.size.cy) as usize
+        {
             return Err(Error::other("CPUI pixel size mismatch"));
         }
         let blend = BLENDFUNCTION {
@@ -184,7 +191,7 @@ impl Layer {
                     cy: self.size.cy,
                 },
                 self.dc,
-                &POINT::default(),
+                &POINT { x: source, y: 0 },
                 0,
                 &blend,
                 ULW_ALPHA,
@@ -195,6 +202,19 @@ impl Layer {
         }
         Ok(())
     }
+}
+
+fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    enabled != 0
 }
 
 fn hit(x: f32, buttons: Option<f32>) -> Option<usize> {
@@ -238,6 +258,26 @@ fn manual_left(cfg: &Config, bounds: (i32, i32), width: i32) -> i32 {
     pos.clamp(l, (r - width).max(l))
 }
 pub fn check() {
+    check_glide();
+    desktop::check_layout();
+    // 点击下一首后保持悬停，模拟媒体会话短暂中断再恢复。关闭封面以单独检查文字。
+    let mut surface = Surface::new(280, 48, 1.);
+    surface.app.hover = true;
+    surface.app.title = "第一首".into();
+    surface.draw_at(0);
+    assert!(surface.app.buttons.is_some());
+    surface.app.title.clear();
+    surface
+        .app
+        .set("等待系统媒体会话", "请打开播放器的系统媒体控件", 0, vec![]);
+    surface.draw_at(50);
+    let pixels = surface.draw_at(400);
+    assert!(pixels.iter().any(|p| p >> 24 > 128));
+    assert!(surface.app.buttons.is_none());
+    surface.app.title = "下一首".into();
+    surface.draw_at(500);
+    surface.draw_at(850);
+    assert!(surface.app.buttons.is_some());
     let mut cfg = Config {
         mode: "taskbar".into(),
         text_align: "center".into(),
@@ -268,6 +308,44 @@ pub fn check() {
     );
     assert_eq!(desktop::gap(300, vec![(0, 280)], false), None);
 }
+fn check_glide() {
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        for align in ["left", "center", "right"] {
+            for step in [44, -44, 640, -640] {
+                let gap = (px(800), px(1220));
+                let width = px(328);
+                let target = anchor(gap.0, gap.1, width, align);
+                let mut glide = Glide::default();
+                glide.begin(0, target + px(step), target, width, scale, 255);
+                let mut distance = i32::MAX;
+                let mut last_alpha = 0;
+                let mut positions = 0;
+                for t in (0..=320).step_by(16) {
+                    let frame = glide.frame(t, target, width, gap);
+                    assert!(frame.x >= gap.0 && frame.x + frame.width <= gap.1);
+                    assert!(frame.width > 0 && frame.source + frame.width <= width);
+                    assert!(frame.alpha >= last_alpha);
+                    let dx = (frame.x - frame.source - target).abs();
+                    assert!(dx <= distance);
+                    positions += (distance != dx) as usize;
+                    last_alpha = frame.alpha;
+                    distance = dx;
+                }
+                assert!(positions >= 9 && distance == 0 && last_alpha == 255 && !glide.moving());
+            }
+        }
+    }
+    // 半途反向时从已显示的像素位置接续，不能回到原始起点。
+    let mut glide = Glide::default();
+    glide.begin(0, 600, 556, 328, 1., 255);
+    let mid = glide.frame(90, 556, 328, (556, 960));
+    glide.begin(90, mid.x - mid.source, 600, 328, 1., mid.alpha);
+    let reversed = glide.frame(90, 600, 328, (600, 960));
+    assert_eq!(mid.x - mid.source, reversed.x - reversed.source);
+    assert!(reversed.source > 0);
+    assert_eq!(glide.frame(400, 600, 328, (600, 960)).x, 600);
+}
 pub fn run(args: &[String]) -> Result<()> {
     let probe = args.iter().any(|s| s == "--probe");
     let demo = args.iter().any(|s| s == "--demo");
@@ -290,6 +368,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if !probe && !demo {
         crate::history::migrate()?;
+        crate::diagnostics::start();
     }
     let exit_event = if probe || demo {
         None
@@ -307,7 +386,7 @@ pub fn run(args: &[String]) -> Result<()> {
             &mut resume,
             exit_event.as_ref(),
         ) {
-            Ok(true) => continue,
+            Ok(true) => event("重建歌词窗口"),
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -486,13 +565,14 @@ fn session(
             )
         });
         let mut last_gap = Instant::now();
-        let mut renewals = 0;
+        let mut retry_secs = 15;
         let mut space = if auto { None } else { Some((x, x + cx)) };
         let mut surface = Surface::configured(cx as _, cy as _, scale, cfg.clone());
         let mut listener =
             (!demo).then(|| Listener::new(cfg.clone(), probe || preview, std::mem::take(resume)));
         surface.app.panel = !taskbar;
         surface.app.fill = auto;
+        surface.app.reduce_motion = !transient && !animations_enabled();
         surface.app.light = desktop::light();
         if demo {
             surface.app.cfg.show_cover = false;
@@ -516,6 +596,10 @@ fn session(
         let mut next_check = start;
         let mut msg = MSG::default();
         let exercise = probe && demo && has("--motion-probe");
+        let mut measured_space = None;
+        let mut glide_frames = 0;
+        let mut clipped_frames = 0;
+        let mut outside_gap = 0;
         let mut effects = 0u64;
         let mut frames = 0u64;
         let mut animated = 0;
@@ -528,6 +612,9 @@ fn session(
         let mut fullscreen = false;
         let mut shown = false;
         let mut drawn_width = cx;
+        let mut glide = Glide::default();
+        let mut source_x = 0;
+        let mut opacity = 255;
         let order = if taskbar { HWND_TOP } else { HWND_TOPMOST };
         'run: loop {
             if timeout > 0 && start.elapsed().as_secs() >= timeout {
@@ -572,14 +659,15 @@ fn session(
                 if let Some(ic) = &mut icon {
                     ic.tooltip(&v.title, &v.artist, locked)
                 }
-                if auto && last_gap.elapsed().as_secs() >= 15 && renewals < 3 {
+                if auto && last_gap.elapsed().as_secs() >= retry_secs {
+                    event("任务栏监测超时，尝试重新连接");
                     watcher = Some(desktop::watch(
                         tray,
                         hwnd,
                         cfg.auto_side == "right",
                         (cfg.width as f32 * scale).round() as i32,
                     ));
-                    renewals += 1;
+                    retry_secs = (retry_secs * 2).min(120);
                     last_gap = Instant::now();
                 }
                 let light = desktop::light();
@@ -599,12 +687,23 @@ fn session(
                     break;
                 }
             }
+            let old_space = space;
             if let Some(rx) = &watcher {
                 while let Ok(s) = rx.try_recv() {
-                    dirty |= s != space;
+                    retry_secs = 15;
                     last_gap = Instant::now();
-                    space = s
+                    measured_space = s
                 }
+                space = measured_space;
+                // 仅隐藏的演示探测：在真实空档内模拟两侧图标增减，不改动系统任务栏。
+                if exercise
+                    && (800..1650).contains(&start.elapsed().as_millis())
+                    && let Some((a, b)) = measured_space
+                {
+                    let inset = ((40. * scale) as i32).min(((b - a - 80) / 2).max(0));
+                    space = Some((a + inset, b - inset));
+                }
+                dirty |= old_space != space;
                 if let Some((a, b)) = space {
                     v.limit = (b - a) as f32 / scale;
                 }
@@ -742,7 +841,10 @@ fn session(
                 if !locked && msg.hwnd == hwnd {
                     let mut p = POINT::default();
                     GetCursorPos(&mut p);
-                    let b = hit((msg.lParam as i16) as f32 / scale, v.buttons);
+                    let b = hit(
+                        (msg.lParam as i16 as i32 + source_x) as f32 / scale,
+                        v.buttons,
+                    );
                     match msg.message {
                         WM_MBUTTONDOWN if !cfg.show_guide => {
                             if let Some(l) = &listener {
@@ -755,6 +857,8 @@ fn session(
                         WM_LBUTTONDOWN => {
                             pressed = b;
                             if b.is_none() && !transient {
+                                glide = Glide::default();
+                                dirty = true;
                                 SetCapture(hwnd);
                                 drag = Some((p, x, y));
                             }
@@ -770,11 +874,13 @@ fn session(
                             }
                         }
                         WM_CAPTURECHANGED => {
+                            dirty |= drag.is_some();
                             drag = None;
                             pressed = None
                         }
                         WM_LBUTTONUP => {
                             if let Some((_, ox, oy)) = drag.take() {
+                                dirty = true;
                                 ReleaseCapture();
                                 if x != ox || y != oy {
                                     if taskbar {
@@ -837,7 +943,7 @@ fn session(
                         hit == hwnd || hit == tray || IsChild(tray, hit) != 0
                     });
                 let button = if hover {
-                    hit((p.x - r.left) as f32 / scale, v.buttons)
+                    hit((p.x - r.left + source_x) as f32 / scale, v.buttons)
                 } else {
                     None
                 };
@@ -882,28 +988,69 @@ fn session(
             last = now;
             let moving = !v.hover && !v.paused && v.words.last().is_some_and(|w| w.1 > v.elapsed);
             let show = !probe && !*hidden && !fullscreen && space.is_some();
+            if !show && !(exercise && space.is_some()) {
+                glide = Glide::default();
+            }
             let moving = (moving || v.animating()) && (show || probe);
             dirty |= moving;
-            if (dirty || show != shown) && (show || probe || frames == 0) {
-                surface.draw();
-                if surface.app.animating() {
-                    effects += 1
+            if (dirty || show != shown || glide.moving()) && (show || probe || frames == 0) {
+                // 仅移动时复用上一帧，不重排文字或重新启动歌词动画。
+                if dirty || show != shown {
+                    surface.draw();
+                    if surface.app.animating() {
+                        effects += 1
+                    }
+                    drawn_width = ((surface.app.visible * scale).round() as i32).clamp(1, cx);
                 }
-                // CPUI 绘制后按内容收缩窗口，固定宽度和自动避让保持稳定。
-                drawn_width = ((surface.app.visible * scale).round() as i32).clamp(1, cx);
-                layer.present(surface.pixels(), drawn_width)?;
+                let mut frame = Placement {
+                    x,
+                    source: 0,
+                    width: drawn_width,
+                    alpha: 255,
+                };
                 if let Some((a, b)) = space
                     && drag.is_none()
                 {
-                    let desired = if auto {
-                        anchor(a, b, drawn_width.min(b - a), &cfg.auto_align)
+                    if auto {
+                        let width = drawn_width.min(b - a);
+                        let target = anchor(a, b, width, &cfg.auto_align);
+                        let ms = start.elapsed().as_millis() as u64;
+                        if old_space != space && (shown || exercise && old_space.is_some()) {
+                            if exercise || animations_enabled() {
+                                glide.begin(ms, x - source_x, target, width, scale, opacity);
+                            } else {
+                                glide = Glide::default();
+                            }
+                        }
+                        frame = glide.frame(ms, target, width, (a, b));
                     } else {
-                        manual_left(&cfg, (rect.left, rect.right), drawn_width)
-                    };
-                    if desired != x || frames == 0 {
-                        x = desired;
-                        SetWindowPos(hwnd, order, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+                        frame.x = manual_left(&cfg, (rect.left, rect.right), drawn_width);
                     }
+                }
+                source_x = frame.source;
+                opacity = frame.alpha;
+                layer.present_slice(surface.pixels(), source_x, frame.width, opacity)?;
+                if frame.x != x || frames == 0 {
+                    x = frame.x;
+                    SetWindowPos(hwnd, order, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+                }
+                if exercise
+                    && auto
+                    && let Some((a, b)) = space
+                {
+                    let mut bounds = RECT::default();
+                    GetWindowRect(hwnd, &mut bounds);
+                    let mut origin = POINT {
+                        x: bounds.left,
+                        y: bounds.top,
+                    };
+                    ScreenToClient(tray, &mut origin);
+                    let actual_width = bounds.right - bounds.left;
+                    glide_frames += glide.moving() as i32;
+                    clipped_frames += (frame.width < drawn_width) as i32;
+                    outside_gap += (origin.x < a
+                        || origin.x + actual_width > b
+                        || actual_width != frame.width) as i32;
                 }
                 frames += 1;
                 if moving {
@@ -927,6 +1074,15 @@ fn session(
                 } else {
                     ShowWindow(hwnd, SW_HIDE);
                 }
+                event(if show {
+                    "显示歌词栏"
+                } else if *hidden {
+                    "用户临时隐藏歌词栏"
+                } else if fullscreen {
+                    "检测到全屏窗口，隐藏歌词栏"
+                } else {
+                    "任务栏无可用空档，隐藏歌词栏"
+                });
                 shown = show;
             }
             if has("--accept")
@@ -945,6 +1101,7 @@ fn session(
                 let _ = std::fs::write(path, status.to_string());
             }
             let moving = moving
+                || glide.moving()
                 || popup.as_ref().is_some_and(menu::Popup::animating)
                 || (surface.app.animating() && (show || probe));
             if moving != high_resolution {
@@ -977,6 +1134,8 @@ fn session(
                 "child":taskbar&&GetParent(hwnd)==tray,"visible":IsWindowVisible(hwnd)!=0,
                 "transparent":GetWindowLongW(hwnd,GWL_EXSTYLE) as u32&WS_EX_TRANSPARENT!=0,
                 "size":[r.right-r.left,r.bottom-r.top],"scale":scale,
+                "auto_gap":if auto { space } else { None },"x":x,
+                "glide_frames":glide_frames,"clipped_frames":clipped_frames,"outside_gap":outside_gap,
                 "timeline":listener.as_ref().map(Listener::has_timeline),"polls":listener.as_ref().map(|l|l.polls),"metadata":listener.as_ref().map(|l|l.received),
                 "tracked_seconds":listener.as_ref().map(Listener::tracked),"cover":surface.app.cover.is_some(),"player_cover":listener.as_ref().map(Listener::player_cover),"gap_found":space.is_some(),"playing":listener.as_ref().map(Listener::active),"cached":listener.as_ref().map(Listener::cached)
             });

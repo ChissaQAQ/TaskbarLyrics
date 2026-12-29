@@ -226,22 +226,12 @@ pub fn gap(width: i32, used: Vec<(i32, i32)>, right: bool) -> Option<(i32, i32)>
 }
 fn pick(
     width: i32,
-    mut used: Vec<(i32, i32)>,
+    used: Vec<(i32, i32)>,
     right: bool,
     want: i32,
     previous: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
-    used.sort_unstable();
-    used.push((width, width));
-    let mut start = 0;
-    let mut gaps = vec![];
-    for (l, r) in used {
-        let end = (l - 6).min(width);
-        if end - start > 60 {
-            gaps.push((start, end))
-        }
-        start = start.max(r + 6)
-    }
+    let gaps = free_spans(0, width - 6, used);
     let overlaps = |(a, b): (i32, i32)| previous.is_some_and(|(l, r)| a < r && b > l);
     let home = |(a, b): (i32, i32)| if right { b > width / 2 } else { a < width / 2 };
     let center = if right { width * 3 / 4 } else { width / 4 };
@@ -262,6 +252,155 @@ fn pick(
             }
         })
 }
+fn free_spans(mut start: i32, limit: i32, mut used: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    used.sort_unstable();
+    let mut gaps = vec![];
+    for (l, r) in used {
+        let end = (l - 6).min(limit);
+        if end - start > 60 {
+            gaps.push((start, end));
+        }
+        start = start.max(r + 6);
+    }
+    if limit - start > 60 {
+        gaps.push((start, limit));
+    }
+    gaps
+}
+// 打开系统菜单时，UIA 可能只列出一部分任务栏按钮。居中的开始按钮
+// 给出了整排图标的左边界，另一端按中线镜像估算，再与实测范围取并集。
+#[derive(Default)]
+struct TaskbarLayout {
+    saw_start: bool,
+    previous: Option<(i32, i32)>,
+    pending: Option<(i32, i32)>,
+    misses: u8,
+}
+impl TaskbarLayout {
+    // UIA 短暂不可用时快速重试。确定没有空档的有效快照仍立即生效。
+    fn missed(&mut self) -> Option<(i32, i32)> {
+        self.pending = None;
+        self.misses = self.misses.saturating_add(1);
+        if self.misses == 1 {
+            crate::diagnostics::event("任务栏采样失败，保留原位置并重试");
+        }
+        if self.misses > 3 {
+            self.previous = None;
+        }
+        self.previous
+    }
+    fn delay(&self) -> Duration {
+        Duration::from_millis(match self.misses {
+            1 => 250,
+            2 => 500,
+            3 => 1000,
+            _ => 2000,
+        })
+    }
+    // 不完整的快照只能收窄已知的空档，不能把漏报的图标区当成新空档。
+    fn incomplete(&mut self, used: Vec<(i32, i32)>) -> Option<(i32, i32)> {
+        self.pending = None;
+        self.misses = 0;
+        let (a, b) = self.previous?;
+        self.previous = free_spans(a, b, used)
+            .into_iter()
+            .max_by_key(|(l, r)| r - l);
+        self.previous
+    }
+
+    fn update(
+        &mut self,
+        width: i32,
+        mut used: Vec<(i32, i32)>,
+        start: Option<(i32, i32)>,
+        right: bool,
+        want: i32,
+    ) -> Option<(i32, i32)> {
+        if used.is_empty() {
+            return self.missed();
+        }
+        self.misses = 0;
+        if let Some((l, r)) = start {
+            self.saw_start = true;
+            // 左对齐的开始按钮贴近边缘，不能镜像到整条任务栏。
+            if l > r - l && l < width / 2 {
+                used.push((l, width - l));
+            }
+        } else if self.saw_start {
+            return self.incomplete(used);
+        }
+        let next = pick(width, used, right, want, self.previous);
+        // 空档缩小或消失时立即避让。仅扩大可用区域时等待连续两次确认。
+        if let (Some((a, b)), Some((l, r))) = (self.previous, next)
+            && l <= a
+            && b <= r
+            && self.pending != next
+        {
+            self.pending = next;
+            return self.previous;
+        }
+        self.pending = next;
+        self.previous = next;
+        next
+    }
+}
+pub fn check_layout() {
+    let mut layout = TaskbarLayout::default();
+    let edges = vec![(6, 158), (1843, 1912)];
+    let mut full = edges.clone();
+    full.push((696, 1225));
+    assert_eq!(
+        layout.update(1920, full, Some((696, 741)), true, 280),
+        Some((1231, 1837))
+    );
+    // 副屏打开菜单，仅上报开始按钮、菜单和时钟；持续多个轮询也不能侵入图标区。
+    let menu = vec![(6, 158), (454, 499), (542, 638), (1843, 1912)];
+    assert_eq!(gap(1920, menu.clone(), true), Some((644, 1837)));
+    assert_eq!(
+        layout.update(1920, menu.clone(), Some((454, 499)), true, 280),
+        Some((1472, 1837))
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            layout.update(1920, vec![(542, 638)], None, true, 280),
+            Some((1472, 1837))
+        );
+    }
+    for expected in [1472, 1252] {
+        assert_eq!(
+            layout.update(1920, edges.clone(), Some((674, 719)), true, 280),
+            Some((expected, 1837))
+        );
+    }
+    let mut left = TaskbarLayout::default();
+    assert_eq!(left.incomplete(vec![(542, 638)]), None);
+    assert_eq!(
+        left.update(1920, menu, Some((454, 499)), false, 280),
+        Some((164, 448))
+    );
+    assert_eq!(
+        left.update(1920, vec![(4, 620), (1843, 1912)], Some((4, 49)), true, 280),
+        Some((626, 1837))
+    );
+    assert_eq!(left.update(1920, vec![(0, 1912)], None, true, 280), None);
+    // 切歌期间控件消失、查询失败、图标区边界变动，仍然保留足够的显示空间。
+    let safe = Some((1252, 1837));
+    assert_eq!(layout.update(1920, vec![], None, true, 280), safe);
+    assert_eq!(layout.delay(), Duration::from_millis(250));
+    assert_eq!(layout.missed(), safe);
+    assert_eq!(layout.incomplete(vec![(1200, 1269)]), Some((1275, 1837)));
+    assert_eq!(layout.delay(), Duration::from_secs(2));
+    assert_eq!(layout.incomplete(vec![(1250, 1840)]), None);
+    assert_eq!(layout.missed(), None);
+    assert_eq!(
+        layout.update(1920, edges, Some((674, 719)), true, 280),
+        safe
+    );
+    for _ in 0..3 {
+        assert_eq!(layout.missed(), safe);
+    }
+    assert_eq!(layout.missed(), None);
+}
 pub fn watch(
     tray: HWND,
     exclude: HWND,
@@ -271,7 +410,26 @@ pub fn watch(
     let (tx, rx) = mpsc::channel();
     let tray = tray as usize;
     let exclude = exclude as usize;
+    // Explorer 重启后允许再次连接，同时限制被系统调用阻塞的 UIA 线程数。
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    if ACTIVE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 4).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return rx;
+    }
+    let slot = Slot;
     std::thread::spawn(move || unsafe {
+        let _slot = slot;
         use windows::Win32::{System::Com::*, UI::Accessibility::*};
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return;
@@ -281,8 +439,7 @@ pub fn watch(
         {
             let _ = uia.SetConnectionTimeout(2000);
             let _ = uia.SetTransactionTimeout(2000);
-            let mut pending = None;
-            let mut previous = None;
+            let mut layout = TaskbarLayout::default();
             loop {
                 let h = tray as HWND;
                 let mut bounds = RECT::default();
@@ -295,6 +452,8 @@ pub fn watch(
                     let children =
                         root.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
                     let mut used = vec![];
+                    let mut start = None;
+                    let mut menu = false;
                     for i in 0..children.Length()?.min(512) {
                         let Ok(item) = children.GetElement(i) else {
                             continue;
@@ -309,6 +468,22 @@ pub fn watch(
                         {
                             continue;
                         }
+                        let span = (
+                            (r.left - bounds.left).max(0),
+                            (r.right - bounds.left).min(width),
+                        );
+                        if span.0 >= span.1 {
+                            continue;
+                        }
+                        let kind = item.CurrentControlType()?;
+                        if start.is_none()
+                            && kind == UIA_ButtonControlTypeId
+                            && item
+                                .CurrentAutomationId()
+                                .is_ok_and(|id| id == "StartButton")
+                        {
+                            start = Some(span);
+                        }
                         if item.CurrentIsOffscreen().is_ok_and(|b| b.as_bool())
                             || item
                                 .CurrentNativeWindowHandle()
@@ -316,36 +491,30 @@ pub fn watch(
                         {
                             continue;
                         }
-                        let kind = item.CurrentControlType()?;
-                        if kind == UIA_PaneControlTypeId
+                        if kind == UIA_MenuControlTypeId || kind == UIA_MenuItemControlTypeId {
+                            menu = true;
+                            continue;
+                        }
+                        if kind == UIA_ToolTipControlTypeId
+                            || kind == UIA_PaneControlTypeId
                             || kind == UIA_ToolBarControlTypeId
                             || kind == UIA_GroupControlTypeId
                         {
                             continue;
                         }
-                        used.push((
-                            (r.left - bounds.left).max(0),
-                            (r.right - bounds.left).min(width),
-                        ));
+                        used.push(span);
                     }
-                    Ok(if used.is_empty() {
-                        None
+                    Ok(if menu && start.is_none() {
+                        layout.incomplete(used)
                     } else {
-                        Some(pick(width, used, right, want, previous))
+                        layout.update(width, used, start, right, want)
                     })
                 })();
-                if let Ok(Some(value)) = result {
-                    if pending.is_none() || pending == Some(value) {
-                        previous = value;
-                        if tx.send(value).is_err() {
-                            break;
-                        }
-                    }
-                    pending = Some(value);
-                } else if tx.send(None).is_err() {
+                let value = result.unwrap_or_else(|_| layout.missed());
+                if tx.send(value).is_err() {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(layout.delay());
                 if IsWindow(exclude as HWND) == 0 {
                     break;
                 }

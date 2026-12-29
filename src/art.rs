@@ -44,6 +44,18 @@ fn from_bytes(bytes: &[u8], size: u32) -> windows::core::Result<Vec<u8>> {
 pub fn key(title: &str, artist: &str) -> String {
     hash(&format!("{title}|{artist}"))
 }
+// 新封面按专辑区分。前半段仍是旧键，便于统计页面复用已有图片。
+pub fn track_key(title: &str, artist: &str, album: Option<&str>) -> String {
+    let mut id = key(title, artist);
+    if let Some(name) = album
+        .map(crate::lyrics::norm)
+        .filter(|name| !name.is_empty())
+    {
+        id.push('-');
+        id.push_str(&hash(&name));
+    }
+    id
+}
 fn path(key: &str) -> std::path::PathBuf {
     home().join("art-cache").join(format!("{key}.png"))
 }
@@ -79,6 +91,15 @@ pub fn usable(pixels: &[u8]) -> bool {
     !(mean > 180. && chroma / count < 12. && squares / count - mean * mean < 64.)
 }
 pub fn check_track(dir: &std::path::Path) {
+    assert_eq!(track_key("A", "B", None), key("A", "B"));
+    assert_ne!(
+        track_key("A", "B", Some("初版")),
+        track_key("A", "B", Some("合辑"))
+    );
+    assert_eq!(
+        track_key("A", "B", Some("Album 1")),
+        track_key("A", "B", Some("album1"))
+    );
     let file = dir.join("test-cover.png");
     let pic = |color: [u8; 4]| color.repeat((SIZE * SIZE) as usize);
     let old = pic([24, 125, 210, 255]);
@@ -90,6 +111,9 @@ pub fn check_track(dir: &std::path::Path) {
     assert!(read_from(&file) == Some(new));
 }
 pub fn read(key: &str) -> Option<Vec<u8>> {
+    read_exact(key).or_else(|| key.split_once('-').and_then(|(old, _)| read_exact(old)))
+}
+pub fn read_exact(key: &str) -> Option<Vec<u8>> {
     read_from(&path(key)).or_else(|| {
         crate::config::legacy(true)
             .iter()
