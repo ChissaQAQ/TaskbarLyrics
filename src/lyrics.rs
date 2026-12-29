@@ -47,7 +47,26 @@ pub struct Cache {
     pub artists: Option<Vec<[String; 2]>>,
 }
 pub type Key = (String, String, String, u64);
-fn filename(k: &Key, dur: u64, karaoke: bool, sub: &str) -> String {
+
+#[derive(Default)]
+pub struct TrackHint {
+    pub album: String,
+    pub track_number: i32,
+}
+fn filename(k: &Key, dur: u64, karaoke: bool, sub: &str, hint: Option<&TrackHint>) -> String {
+    if let Some(hint) = hint {
+        return format!(
+            "{}.json",
+            hash(&format!(
+                "v15|qq|{}|{}|{dur}|{}|{sub}|{}|{}",
+                k.1,
+                k.2,
+                karaoke as u8,
+                norm(&hint.album),
+                hint.track_number
+            ))
+        );
+    }
     format!(
         "{}.json",
         hash(&format!(
@@ -59,7 +78,28 @@ fn filename(k: &Key, dur: u64, karaoke: bool, sub: &str) -> String {
 fn dir() -> PathBuf {
     home().join("lyrics-cache")
 }
-pub fn load(k: &Key, c: &Config) -> Cache {
+pub fn load(k: &Key, c: &Config, hint: &TrackHint) -> Cache {
+    if !crate::qqmusic::is_qqmusic(&k.0) {
+        return read_cached(k, c, None);
+    }
+    let cache = read_cached(k, c, Some(hint));
+    if !cache.lines.is_empty() {
+        return cache;
+    }
+    // 旧版跨播放器缓存仅用于临时显示，联网时重新核对版本。
+    let mut old = read_cached(k, c, None);
+    if !hint.album.is_empty()
+        && old
+            .album
+            .as_deref()
+            .is_some_and(|al| !al.is_empty() && norm(al) != norm(&hint.album))
+    {
+        return Cache::default();
+    }
+    old.at = 0;
+    old
+}
+fn read_cached(k: &Key, c: &Config, hint: Option<&TrackHint>) -> Cache {
     let mut stale = None;
     let mut fallback = None;
     for base in std::iter::once(dir()).chain(
@@ -73,7 +113,7 @@ pub fn load(k: &Key, c: &Config) -> Cache {
                     if fallback.is_some() && sub != c.second_line {
                         continue;
                     }
-                    let path = base.join(filename(k, dur, karaoke, sub));
+                    let path = base.join(filename(k, dur, karaoke, sub, hint));
                     if !fs::metadata(&path).is_ok_and(|m| m.len() < 4 * 1024 * 1024) {
                         continue;
                     }
@@ -111,11 +151,17 @@ pub fn load(k: &Key, c: &Config) -> Cache {
     }
     stale.or(fallback).unwrap_or_default()
 }
-pub fn store(k: &Key, c: &Config, d: &Cache) {
+pub fn store(k: &Key, c: &Config, hint: &TrackHint, d: &Cache) {
     if d.lines.is_empty() {
         return;
     }
-    let path = dir().join(filename(k, k.3, c.karaoke, &c.second_line));
+    let path = dir().join(filename(
+        k,
+        k.3,
+        c.karaoke,
+        &c.second_line,
+        crate::qqmusic::is_qqmusic(&k.0).then_some(hint),
+    ));
     if let Ok(bytes) = serde_json::to_vec(d)
         && write(&path, &bytes).is_ok()
     {
@@ -153,6 +199,9 @@ pub fn norm(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect();
+    simplified(t)
+}
+pub(crate) fn simplified(t: String) -> String {
     if t.is_ascii() {
         return t;
     }
@@ -621,7 +670,7 @@ fn decorated(title: &str, base: &str) -> bool {
     .iter()
     .any(|tag| extra.contains(tag))
 }
-fn score(k: &Key, name: &str, artist: &str, dur: u64) -> Option<i32> {
+pub(crate) fn score(k: &Key, name: &str, artist: &str, dur: u64) -> Option<i32> {
     let a = norm(&k.1);
     let b = norm(name);
     if a.is_empty() || b.is_empty() || k.3 > 0 && dur > 0 && k.3.abs_diff(dur) > 20 {
@@ -798,6 +847,14 @@ pub fn fetch(k: &Key, c: &Config) -> Option<Cache> {
     fetch_while(k, c, || true)
 }
 pub fn fetch_while(k: &Key, c: &Config, current: impl Fn() -> bool) -> Option<Cache> {
+    fetch_hinted(k, c, &TrackHint::default(), current)
+}
+pub fn fetch_hinted(
+    k: &Key,
+    c: &Config,
+    hint: &TrackHint,
+    current: impl Fn() -> bool,
+) -> Option<Cache> {
     if !c.online || k.1.trim().is_empty() || !current() {
         return None;
     }
@@ -809,33 +866,36 @@ pub fn fetch_while(k: &Key, c: &Config, current: impl Fn() -> bool) -> Option<Ca
         let data = query(url)?;
         current().then_some(data)
     };
-    let mut result = songs(k, c, false, &request)
-        .or_else(|| songs(k, c, true, &request))
-        .or_else(|| {
-            let mut url = format!(
-                "https://lrclib.net/api/get?track_name={}&artist_name={}",
-                escape(&k.1),
-                escape(&k.2)
-            );
-            if k.3 > 0 {
-                url.push_str(&format!("&duration={}", k.3))
-            }
-            let d = request(&url)?;
-            let duration = d["duration"].as_f64().unwrap_or_default().round() as u64;
-            score(
-                k,
-                d["trackName"].as_str().unwrap_or(&k.1),
-                d["artistName"].as_str().unwrap_or_default(),
-                duration,
-            )?;
-            Some(Cache {
-                lines: lrc(d["syncedLyrics"].as_str()?),
-                id: Some(format!("lrc:{}", strval(&d["id"]))),
-                src: "lrclib".into(),
-                album: d["albumName"].as_str().map(str::to_owned),
-                ..Default::default()
-            })
-        })?;
+    let mut result = if crate::qqmusic::is_qqmusic(&k.0) {
+        crate::qqmusic::fetch_lyrics(k, hint, c, &current).or_else(|| songs(k, c, false, &request))
+    } else {
+        songs(k, c, false, &request).or_else(|| songs(k, c, true, &request))
+    }
+    .or_else(|| {
+        let mut url = format!(
+            "https://lrclib.net/api/get?track_name={}&artist_name={}",
+            escape(&k.1),
+            escape(&k.2)
+        );
+        if k.3 > 0 {
+            url.push_str(&format!("&duration={}", k.3))
+        }
+        let d = request(&url)?;
+        let duration = d["duration"].as_f64().unwrap_or_default().round() as u64;
+        score(
+            k,
+            d["trackName"].as_str().unwrap_or(&k.1),
+            d["artistName"].as_str().unwrap_or_default(),
+            duration,
+        )?;
+        Some(Cache {
+            lines: lrc(d["syncedLyrics"].as_str()?),
+            id: Some(format!("lrc:{}", strval(&d["id"]))),
+            src: "lrclib".into(),
+            album: d["albumName"].as_str().map(str::to_owned),
+            ..Default::default()
+        })
+    })?;
     if result.lines.is_empty() || !current() {
         return None;
     }
@@ -947,6 +1007,29 @@ pub fn check() {
         online: true,
         ..Default::default()
     };
+    let qq = (
+        "Tencent.QQMusic".into(),
+        "QQNative".into(),
+        "Cloud".into(),
+        200,
+    );
+    let hint = TrackHint {
+        album: "Sky".into(),
+        track_number: 3,
+    };
+    let data = fetch_hinted(&qq, &cfg, &hint, || true).unwrap();
+    assert_eq!(data.src, "qq");
+    assert_eq!(data.album.as_deref(), Some("Sky"));
+    assert_eq!(data.lines[0].tr.as_deref(), Some("雨"));
+    let edition = TrackHint {
+        album: "Live".into(),
+        track_number: 3,
+    };
+    assert_ne!(
+        filename(&qq, 200, true, "off", Some(&hint)),
+        filename(&qq, 200, true, "off", Some(&edition))
+    );
+    assert!(fetch_hinted(&qq, &cfg, &hint, || false).is_none());
     let key = ("test".into(), "Netease".into(), "Cloud".into(), 200);
     let checks = std::cell::Cell::new(0);
     assert!(

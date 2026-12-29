@@ -6,6 +6,7 @@ use crate::{
     diagnostics::event,
     lookup,
     lyrics::{self, Cache, Key},
+    qqmusic,
     stats::{Recorder, Segment},
 };
 use std::sync::{
@@ -82,6 +83,8 @@ struct Sample {
     key: (String, String, String, u64),
     position: Option<u64>,
     timeline: Option<(u64, i64)>,
+    raw_reading: Option<qqmusic::Reading>,
+    waiting_handover: bool,
     playing: bool,
     at: Instant,
 }
@@ -92,7 +95,10 @@ impl Sample {
             key: self.key.clone(),
             config: cfg.clone(),
             force,
-            album: art::album(&self.meta).map(str::to_owned),
+            hint: lyrics::TrackHint {
+                album: art::album(&self.meta).unwrap_or_default().to_owned(),
+                track_number: self.meta.tn,
+            },
         }
     }
     fn album<'a>(&'a self, cache: &'a Cache) -> &'a str {
@@ -152,20 +158,37 @@ fn read(
     }
     Ok((sample, s))
 }
+fn utc_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 fn read_sample(s: &Session, id: String) -> windows::core::Result<(Sample, Properties)> {
     let p = s.TryGetMediaPropertiesAsync()?.join()?;
     let t = s.GetTimelineProperties()?;
-    let pos = t.Position()?.Duration.max(0) as u64 / 10000;
-    let end = t.EndTime()?.Duration.max(0) as u64 / 10000000;
+    let qq = qqmusic::is_qqmusic(&id);
+    let start = if qq {
+        t.StartTime().map_or(0, |v| v.Duration.max(0))
+    } else {
+        0
+    };
+    let pos = (t.Position()?.Duration.max(0) - start).max(0) as u64 / 10000;
+    let duration_ms = (t.EndTime()?.Duration.max(0) - start).max(0) as u64 / 10000;
+    let end = duration_ms / 1000;
     let info = s.GetPlaybackInfo()?;
     let active = info.PlaybackStatus()? == Status::Playing;
     let at = Instant::now();
     let updated = t.LastUpdatedTime()?.UniversalTime;
-    let position = if updated >= 126227808000000000 && (pos > 0 || end > 0) {
-        let utc = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+    let valid = updated >= 126227808000000000;
+    let raw_reading = (qq && valid && duration_ms > 0).then(|| qqmusic::Reading {
+        pos_ms: pos,
+        dur_ms: duration_ms,
+        updated_utc_ms: (updated as u64 - 116444736000000000) / 10000,
+        updated_raw: updated,
+    });
+    let position = if valid && (pos > 0 || end > 0) {
+        let utc = utc_now_ms();
         let gap = utc.saturating_sub((updated as u64 - 116444736000000000) / 10000);
         let cap = if end > 0 { end * 1000 } else { 3600000 };
         Some(if active {
@@ -219,6 +242,8 @@ fn read_sample(s: &Session, id: String) -> windows::core::Result<(Sample, Proper
             playing: active,
             at,
             timeline: position.map(|_| (pos, updated)),
+            raw_reading,
+            waiting_handover: false,
         },
         p,
     ))
@@ -237,7 +262,7 @@ impl Resume {
             return;
         };
         let keep = Duration::from_secs(if old.playing { 30 } else { 600 });
-        if same_track(&old.key, &next.key) && next.at.saturating_duration_since(old.at) <= keep {
+        if same_recording(&old, next) && next.at.saturating_duration_since(old.at) <= keep {
             next.follow(&old);
         }
     }
@@ -245,8 +270,50 @@ impl Resume {
 fn same_track(a: &Key, b: &Key) -> bool {
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && (a.3 == b.3 || a.3 == 0 || b.3 == 0)
 }
+fn same_recording(a: &Sample, b: &Sample) -> bool {
+    if !same_track(&a.key, &b.key) {
+        return false;
+    }
+    if qqmusic::is_qqmusic(&a.key.0) {
+        let al_a = a.meta.al.trim();
+        let al_b = b.meta.al.trim();
+        if !al_a.is_empty() && !al_b.is_empty() && !al_a.eq_ignore_ascii_case(al_b) {
+            return false;
+        }
+        if a.meta.tn > 0 && b.meta.tn > 0 && a.meta.tn != b.meta.tn {
+            return false;
+        }
+    }
+    true
+}
 impl Sample {
+    fn stabilize(&mut self, tl: &mut qqmusic::Timeline, now_ms: u64) {
+        tl.select(
+            &self.key.1,
+            &self.key.2,
+            &self.meta.al,
+            self.meta.tn,
+            self.at,
+        );
+        if let Some((p, d)) = tl.resolve(self.raw_reading, self.playing, self.at, now_ms) {
+            self.key.3 = d / 1000;
+            self.position = Some(p);
+            self.timeline = Some((p, self.raw_reading.map_or(0, |r| r.updated_raw)));
+        } else if self.raw_reading.is_some() || tl.waiting_for_track(self.at) {
+            // QQ 音乐可能先换歌名，稍后才换时间轴。不要拿上一首的时长搜词。
+            self.waiting_handover = tl.waiting_for_track(self.at);
+            self.key.3 = 0;
+            self.timeline = None;
+            self.position = self.waiting_handover.then_some(0);
+        }
+    }
     fn follow(&mut self, old: &Self) {
+        if self.waiting_handover
+            || old.waiting_handover
+            || self.raw_reading.is_some() && self.timeline.is_some()
+        {
+            return;
+        }
         if self.timeline.is_none() || self.timeline == old.timeline {
             let base = position(old, self.at);
             self.position = Some(if self.timeline.is_none() {
@@ -297,6 +364,9 @@ impl Listener {
             let mut poll = cover::Poll::default();
             let art_changed = Arc::new(AtomicBool::new(false));
             let mut watch: Option<Watch> = None;
+            let mut qq_tl = qqmusic::Timeline::default();
+            let mut qq_active = false;
+            let mut empty_polls = 0u8;
             let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 if manager.is_none() {
@@ -312,8 +382,28 @@ impl Listener {
                     .ok()
                 });
                 let (sample, session) = match readout {
-                    Some((s, c)) => (Some(s), Some(c)),
-                    None => (None, None),
+                    Some((mut s, c)) => {
+                        empty_polls = 0;
+                        if qqmusic::is_qqmusic(&s.key.0) {
+                            qq_active = true;
+                            s.stabilize(&mut qq_tl, utc_now_ms());
+                        } else if qq_active {
+                            qq_active = false;
+                            qq_tl.reset();
+                        }
+                        (Some(s), Some(c))
+                    }
+                    None => {
+                        if qq_active {
+                            empty_polls += 1;
+                            if empty_polls == 6 {
+                                manager = None;
+                                qq_tl.reset();
+                                qq_active = false;
+                            }
+                        }
+                        (None, None)
+                    }
                 };
                 if session.as_ref() != watch.as_ref().map(|w| &w.0) {
                     watch = session
@@ -323,6 +413,10 @@ impl Listener {
                 if sample.is_none() {
                     poll = cover::Poll::default();
                 }
+                let desktop = sample
+                    .as_ref()
+                    .filter(|s| qqmusic::is_desktop(&s.key.0))
+                    .map(|s| s.playing);
                 if tx.send(sample).is_err() {
                     break;
                 }
@@ -335,6 +429,18 @@ impl Listener {
                                 1 => "切换播放状态",
                                 _ => "下一首",
                             });
+                            if let Some(playing) = desktop {
+                                use qqmusic::Control;
+                                let action = match i {
+                                    0 => Control::Prev,
+                                    1 if playing => Control::Pause,
+                                    1 => Control::Play,
+                                    _ => Control::Next,
+                                };
+                                if qqmusic::send_control(action) {
+                                    continue;
+                                }
+                            }
                             let result = match i {
                                 0 => s.TrySkipPreviousAsync(),
                                 1 => s.TryTogglePlayPauseAsync(),
@@ -396,6 +502,7 @@ impl Listener {
             line.tr = None;
         }
         if let Some(sample) = &self.current
+            && !sample.waiting_handover
             && (mode != "off" || self.cache.lines.is_empty())
         {
             let _ = self
@@ -459,10 +566,11 @@ impl Listener {
                 continue;
             };
             self.received += 1;
+            let mut request_track = false;
             if self
                 .current
                 .as_ref()
-                .is_none_or(|old| !same_track(&old.key, &next.key))
+                .is_none_or(|old| !same_recording(old, &next))
             {
                 self.art_saved = false;
                 self.song_offset = 0;
@@ -486,15 +594,14 @@ impl Listener {
                 self.cache = Cache::default();
                 self.serial = self.serial.wrapping_add(1);
                 self.generation.set(self.serial);
-                event(if next.timeline.is_some() {
+                event(if next.waiting_handover {
+                    "切换歌曲，等待 QQ 音乐更新进度"
+                } else if next.timeline.is_some() {
                     "切换歌曲，使用播放器时间轴"
                 } else {
                     "切换歌曲，使用本地计时"
                 });
-                let _ = self
-                    .requests
-                    .send(next.request(self.serial, &self.cfg, self.refresh));
-                self.refresh = false;
+                request_track = true;
                 v.title = title.clone();
                 v.artist = artist.clone();
                 v.set(title, artist, 0, vec![]);
@@ -505,10 +612,17 @@ impl Listener {
                     changed = true
                 }
                 next.follow(old);
+                request_track = old.waiting_handover;
                 // 时长补报不改变已发请求的曲目标识，保留首个已知时长。
                 if next.key.3 == 0 {
                     next.key.3 = old.key.3;
                 }
+            }
+            if request_track && !next.waiting_handover {
+                let _ = self
+                    .requests
+                    .send(next.request(self.serial, &self.cfg, self.refresh));
+                self.refresh = false;
             }
             if let Some(pic) = next.cover.take() {
                 changed |= self.covers.accept(
@@ -566,7 +680,7 @@ impl Listener {
         let Some(sample) = &self.current else {
             return changed;
         };
-        if self.refresh {
+        if self.refresh && !sample.waiting_handover {
             self.serial = self.serial.wrapping_add(1);
             self.generation.set(self.serial);
             let _ = self
@@ -739,6 +853,8 @@ fn check_sessions() {
                     cover: None,
                     position: None,
                     timeline: None,
+                    raw_reading: None,
+                    waiting_handover: false,
                     at: Instant::now(),
                 },
                 i,
@@ -781,6 +897,9 @@ fn check_sessions() {
     }
 }
 fn position(s: &Sample, now: Instant) -> u64 {
+    if s.waiting_handover {
+        return 0;
+    }
     s.position.unwrap_or_default()
         + if s.playing {
             now.saturating_duration_since(s.at).as_millis() as u64
@@ -875,6 +994,8 @@ fn check_covers() {
             meta: Segment::default(),
             position: None,
             timeline: None,
+            raw_reading: None,
+            waiting_handover: false,
             playing: false,
             at,
         }))
@@ -1006,6 +1127,57 @@ fn check_covers() {
     assert_eq!(v.words, [(50, 280, 3), (280, 690, 6)]);
     listener.current.as_mut().unwrap().position = Some(87000);
 
+    // 将切歌交接贯穿到搜词队列，旧时长不能参与匹配，新时长到达只发一次。
+    while work.try_recv().is_ok() {}
+    let mut tl = qqmusic::Timeline::default();
+    let mut publish = |title: &str, album: &str, sec: u64, pos: u64, dur: u64, stamp: u64| {
+        let mut s = Sample {
+            key: ("Tencent.QQMusic".into(), title.into(), "Singer".into(), dur),
+            meta: Segment {
+                al: album.into(),
+                tn: 2,
+                ..Default::default()
+            },
+            at: at + Duration::from_secs(sec),
+            cover: None,
+            playing: true,
+            position: None,
+            timeline: None,
+            waiting_handover: false,
+            raw_reading: Some(qqmusic::Reading {
+                pos_ms: pos,
+                dur_ms: dur * 1000,
+                updated_utc_ms: stamp,
+                updated_raw: stamp as i64,
+            }),
+        };
+        s.stabilize(&mut tl, 100000 + sec * 1000);
+        tx.send(Some(s)).unwrap();
+    };
+    publish("First", "Single", 0, 95000, 180, 100000);
+    listener.update(&mut v);
+    assert_eq!(work.try_recv().unwrap().key.3, 180);
+    publish("Next", "Album", 1, 95000, 180, 100000);
+    listener.update(&mut v);
+    assert_eq!(v.title, "Next");
+    assert!(work.try_recv().is_err());
+    assert_eq!(listener.position_ms(), Some(0));
+    publish("Next", "Album", 2, 500, 240, 102000);
+    publish("Next", "Album", 3, 1500, 240, 103000);
+    listener.update(&mut v);
+    let req = work.try_recv().unwrap();
+    assert_eq!(req.key.3, 240);
+    assert_eq!(req.hint.album, "Album");
+    assert_eq!(req.hint.track_number, 2);
+    assert!(work.try_recv().is_err());
+    publish("Next", "Live", 4, 1500, 240, 103000);
+    listener.update(&mut v);
+    assert!(work.try_recv().is_err());
+    publish("Next", "Live", 8, 1500, 240, 103000);
+    listener.update(&mut v);
+    let expired = work.try_recv().unwrap();
+    assert_eq!(expired.key.3, 0);
+    assert_eq!(expired.hint.album, "Live");
     let mut resume = listener.into_resume();
     let sample = |key: &Key, secs| Sample {
         key: key.clone(),
@@ -1014,6 +1186,8 @@ fn check_covers() {
         at: at + Duration::from_secs(secs),
         meta: Segment::default(),
         timeline: None,
+        raw_reading: None,
+        waiting_handover: false,
         cover: None,
     };
     let mut next = sample(&a, 90);

@@ -20,7 +20,7 @@ pub struct Request {
     pub key: Key,
     pub config: Config,
     pub force: bool,
-    pub album: Option<String>,
+    pub hint: lyrics::TrackHint,
 }
 pub type ResultRow = (u64, Key, Cache, Option<Vec<u8>>);
 type Picture = (u64, String);
@@ -85,13 +85,13 @@ pub fn start(generation: &Generation) -> (Sender<Request>, Receiver<ResultRow>) 
             if serial != latest.load(Ordering::Relaxed) {
                 continue;
             }
-            let cache = lyrics::load(key, c);
+            let cache = lyrics::load(key, c, &job.hint);
             let refresh = c.online
                 && (job.force
                     || cache.lines.is_empty()
                     || config::now().saturating_sub(cache.at) >= 30 * 86400);
             let cover = if c.show_cover || c.stats_enabled && c.stats_images {
-                let album = job.album.as_deref();
+                let album = (!job.hint.album.is_empty()).then_some(job.hint.album.as_str());
                 let id = art::track_key(&key.1, &key.2, album);
                 // 已知专辑时，只有曲库也确认专辑一致才复用未区分专辑的旧图。
                 if album.is_some()
@@ -130,7 +130,7 @@ pub fn start(generation: &Generation) -> (Sender<Request>, Receiver<ResultRow>) 
             key,
             config: c,
             force,
-            ..
+            hint,
         }) = newest(&search)
         {
             let current = || latest.load(Ordering::Relaxed) == serial;
@@ -141,7 +141,7 @@ pub fn start(generation: &Generation) -> (Sender<Request>, Receiver<ResultRow>) 
             if !current() {
                 continue;
             }
-            let Some(data) = lyrics::fetch_while(&key, &c, current) else {
+            let Some(data) = lyrics::fetch_hinted(&key, &c, &hint, current) else {
                 if current() {
                     event("未取得匹配歌词");
                 }
@@ -150,7 +150,7 @@ pub fn start(generation: &Generation) -> (Sender<Request>, Receiver<ResultRow>) 
             if !current() {
                 continue;
             }
-            lyrics::store(&key, &c, &data);
+            lyrics::store(&key, &c, &hint, &data);
             if current() {
                 event("已取得在线歌词");
                 if tx.send((serial, key, data, None)).is_err() {

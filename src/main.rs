@@ -15,6 +15,7 @@ mod menu;
 mod motion;
 mod net;
 mod panel;
+mod qqmusic;
 mod stats;
 mod update;
 mod view;
@@ -119,6 +120,7 @@ fn main() {
     }
     if args.get(1).is_some_and(|s| s == "--test") {
         config::check();
+        qqmusic::check();
         lookup::check();
         lyrics::check();
         stats::check();

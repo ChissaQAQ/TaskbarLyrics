@@ -201,12 +201,21 @@ impl Config {
             .any(|b| !b.trim().is_empty() && id.contains(&b.trim().to_lowercase()))
             && match self.player_source.as_str() {
                 "netease" => cloud,
+                "qqmusic" => crate::qqmusic::is_qqmusic(&id),
                 "others" => !cloud,
                 _ => true,
             }
     }
 }
 pub fn check() {
+    let mut only_qq = Config {
+        player_source: "qqmusic".into(),
+        ..Default::default()
+    };
+    assert!(only_qq.allows("Tencent.QQMusic"));
+    assert!(!only_qq.allows("cloudmusic.exe"));
+    only_qq.player_blocklist.push("QQMusic".into());
+    assert!(!only_qq.allows("Tencent.QQMusic"));
     let before = Config {
         float_x: Some(10),
         ..Config::default()
