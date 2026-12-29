@@ -10,6 +10,19 @@ use cpui::{
     Options, Rect, Sizing, Theme, Ui,
 };
 use std::{fs, path::Path};
+pub mod welcome;
+
+fn monitors(fixture: bool, selected: i32) -> Vec<(i32, String)> {
+    let mut options = vec![(0, "主显示器".to_owned())];
+    for i in 1..=15 {
+        if (fixture && i == 1) || (!fixture && !desktop::taskbar(i).is_null()) || selected == i {
+            options.push((i, format!("显示器 {}", i + 1)))
+        } else {
+            break;
+        }
+    }
+    options
+}
 fn theme(dark: bool) -> Theme {
     let base = if dark {
         Theme::dark().with_accent(Color::hex(0x60cdff))
@@ -127,7 +140,14 @@ struct Preview {
     pixels: Vec<u8>,
 }
 impl Preview {
-    fn new(cfg: &Config, light: bool, hover: bool, size: (u32, u32), scale: f32) -> Self {
+    fn new(
+        cfg: &Config,
+        light: bool,
+        hover: bool,
+        size: (u32, u32),
+        scale: f32,
+        compact: bool,
+    ) -> Self {
         use crate::view::{LINE_MS, NEXT, Surface, TOP};
         let (w, h) = size;
         let mut s = Surface::configured(w, h, scale, cfg.clone());
@@ -138,9 +158,15 @@ impl Preview {
         v.hover = hover;
         v.title = "沿着星光".into();
         v.artist = "示例歌手".into();
+        let (line, next) = if compact {
+            v.cover = Some(crate::bench::demo_art());
+            ("晚风穿过长街", "灯火慢慢亮起来")
+        } else {
+            (TOP, NEXT)
+        };
         v.set(
-            TOP,
-            if cfg.second_line == "off" { "" } else { NEXT },
+            line,
+            if cfg.second_line == "off" { "" } else { next },
             if cfg.karaoke { LINE_MS } else { 0 },
             vec![],
         );
@@ -168,6 +194,7 @@ impl Preview {
 }
 struct Panel {
     cfg: Config,
+    guide: Option<std::process::Child>,
     checking: Option<std::thread::JoinHandle<String>>,
     download: Option<std::thread::JoinHandle<std::io::Result<crate::update::Download>>>,
     tab: usize,
@@ -201,6 +228,7 @@ impl Panel {
         let auto = !fixture && desktop::autostart();
         let board = (tab >= 4).then(|| Board::new(tab == 5, fixture, cfg.stats_images));
         Self {
+            guide: None,
             checking: None,
             download: None,
             baseline: Some(cfg.clone()),
@@ -264,11 +292,63 @@ impl Panel {
         self.notice = "已应用".into();
         true
     }
+    // 引导在单独的进程中保存。刷新已应用的项目，保留设置页上尚未提交的改动。
+    fn sync_guide(&mut self, latest: Config, startup: bool) {
+        if let Some(original) = &self.baseline
+            && let Ok(merged) = self.cfg.merged(original, &latest)
+        {
+            self.cfg = merged;
+            self.baseline = Some(latest);
+        }
+        if self.auto == self.auto_before {
+            self.auto = startup;
+        }
+        self.auto_before = startup;
+    }
+    fn poll_guide(&mut self, ui: &mut Ui) {
+        let Some(child) = &mut self.guide else { return };
+        match child.try_wait() {
+            Ok(None) => {
+                ui.request_repaint_after(std::time::Duration::from_millis(350));
+                return;
+            }
+            Ok(Some(exit)) if exit.success() => {
+                if let Ok(latest) = Config::read() {
+                    self.sync_guide(latest, desktop::autostart());
+                }
+            }
+            _ => self.notice = "新手引导未能正常运行".into(),
+        }
+        self.guide = None;
+    }
     fn settings(&mut self, ui: &mut Ui) {
-        let c = &mut self.cfg;
-        if self.tab != 2 {
+        if self.tab == 3 {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(TABS[3]).font_semibold().text_size(25);
+                ui.spacer();
+                if ui
+                    .button("重新查看新手引导")
+                    .icon(Icon::Compass)
+                    .disabled(self.guide.is_some())
+                    .clicked()
+                    && !self.fixture
+                {
+                    match std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).arg("--guide").spawn())
+                    {
+                        Ok(child) => {
+                            self.guide = Some(child);
+                            self.notice.clear();
+                            ui.request_repaint_after(std::time::Duration::from_millis(350));
+                        }
+                        Err(_) => self.notice = "无法打开新手引导".into(),
+                    }
+                }
+            });
+        } else if self.tab != 2 {
             ui.text(TABS[self.tab]).font_semibold().text_size(25);
         }
+        let c = &mut self.cfg;
         match self.tab {
             0 => {
                 group(ui, "显示", |ui| {
@@ -281,17 +361,7 @@ impl Panel {
                     );
                     if c.mode == "taskbar" {
                         ui.separator();
-                        let mut monitors = vec![(0, "主显示器".to_owned())];
-                        for i in 1..=15 {
-                            if (self.fixture && i == 1)
-                                || (!self.fixture && !desktop::taskbar(i).is_null())
-                                || c.monitor == i
-                            {
-                                monitors.push((i, format!("显示器 {}", i + 1)))
-                            } else {
-                                break;
-                            }
-                        }
+                        let monitors = monitors(self.fixture, c.monitor);
                         row(
                             ui,
                             "显示器",
@@ -892,6 +962,7 @@ pub fn tabs(ui: &mut Ui, index: &mut usize, labels: &[&str]) {
 }
 impl App for Panel {
     fn ui(&mut self, ui: &mut Ui) {
+        self.poll_guide(ui);
         if self.checking.as_ref().is_some_and(|job| job.is_finished()) {
             self.notice = self
                 .checking
@@ -1049,7 +1120,7 @@ impl App for Panel {
             if self.preview.as_ref().is_none_or(|p| {
                 p.cfg != self.cfg || p.size != size || p.light != light || p.hover != hover
             }) {
-                self.preview = Some(Preview::new(&self.cfg, light, hover, size, scale));
+                self.preview = Some(Preview::new(&self.cfg, light, hover, size, scale, false));
             }
             let p = self.preview.as_ref().unwrap();
             f.rounded(r, 8., Color::hex(if light { 0xe3eaf4 } else { 0x202838 }));
@@ -1100,6 +1171,7 @@ fn dimensions(tab: usize) -> (u32, u32, u32, u32) {
     }
 }
 pub fn shots(dir: &Path) {
+    welcome::shots(dir);
     for tab in 0..6 {
         let (w, h, mw, mh) = dimensions(tab);
         let mut panel = Panel::new(tab, true);
@@ -1113,6 +1185,17 @@ pub fn shots(dir: &Path) {
         }
         if let Some(b) = &mut panel.board {
             write(&dir.join(format!("share{tab}.png")), &b.image().unwrap()).unwrap();
+        }
+        if tab == 3 {
+            let mut saved = panel.cfg.clone();
+            saved.online = true;
+            saved.auto_side = "left".into();
+            panel.cfg.font_size = 19;
+            panel.sync_guide(saved.clone(), true);
+            assert!(panel.auto && panel.auto_before && panel.cfg.online);
+            assert_eq!(panel.cfg.auto_side, "left");
+            assert_eq!(panel.cfg.font_size, 19);
+            assert_eq!(panel.baseline, Some(saved));
         }
     }
     preview_shots(dir);

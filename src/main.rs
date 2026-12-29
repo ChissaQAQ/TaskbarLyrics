@@ -22,6 +22,12 @@ mod view;
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if let Some(mode @ ("--welcome" | "--guide")) = args.get(1).map(String::as_str) {
+        if panel::welcome::run(mode == "--guide").is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     if args.get(1).is_some_and(|s| s == "--apply-update") {
         if let Err(e) = update::apply(&args[2..]) {
             if let Ok(exe) = std::env::current_exe() {

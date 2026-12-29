@@ -129,6 +129,22 @@ fn select_session<T, P>(
     }
     None
 }
+// 首次设置只检测系统媒体会话。沿用正式过滤规则，不读取封面或发起曲库请求。
+pub fn detect_player(cfg: &Config) -> Option<&'static str> {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    let result = (|| {
+        let manager = Manager::RequestAsync().ok()?.join().ok()?;
+        let options = Config {
+            show_cover: false,
+            stats_images: false,
+            ..cfg.clone()
+        };
+        let (sample, _) = read(&manager, &options, &mut cover::Poll::default(), false).ok()?;
+        Some(crate::stats::music_player(&sample.key.0).unwrap_or("系统媒体播放器"))
+    })();
+    unsafe { RoUninitialize() };
+    result
+}
 fn read(
     m: &Manager,
     cfg: &Config,

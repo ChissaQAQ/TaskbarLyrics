@@ -369,6 +369,12 @@ pub fn run(args: &[String]) -> Result<()> {
     if !probe && !demo {
         crate::history::migrate()?;
         crate::diagnostics::start();
+        if !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--accept" | "--motion-probe" | "--seconds"))
+        {
+            crate::panel::welcome::first_run();
+        }
     }
     let exit_event = if probe || demo {
         None

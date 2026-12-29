@@ -150,7 +150,7 @@ impl Config {
             ..Self::default()
         }
     }
-    fn read() -> io::Result<Self> {
+    pub(crate) fn read() -> io::Result<Self> {
         let mut cfg: Self = match fs::read(home().join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::initial(),
@@ -164,7 +164,7 @@ impl Config {
     }
     // 设置窗口和歌词条分属不同进程。只用窗口内改过的字段覆盖最新配置，
     // 包括显式改成 None 的坐标；同一字段两边都改过时，以本次应用为准。
-    fn merged(&self, baseline: &Self, latest: &Self) -> io::Result<Self> {
+    pub(crate) fn merged(&self, baseline: &Self, latest: &Self) -> io::Result<Self> {
         let before = serde_json::to_value(baseline)?;
         let mut result = serde_json::to_value(latest)?;
         let edits = serde_json::to_value(self)?;

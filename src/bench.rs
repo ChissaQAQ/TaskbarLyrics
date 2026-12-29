@@ -186,7 +186,7 @@ fn button_samples(dir: &Path) {
     )
     .unwrap();
 }
-fn demo_art() -> Vec<u8> {
+pub(crate) fn demo_art() -> Vec<u8> {
     let mut art = vec![];
     for y in 0..96 {
         for x in 0..96 {
